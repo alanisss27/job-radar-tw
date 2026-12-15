@@ -31,10 +31,13 @@ def workflow():
 
 
 def test_trigger_permissions_and_secret_scope(workflow):
+    assert list(workflow["on"]) == ["workflow_dispatch"]
     choice = workflow["on"]["workflow_dispatch"]["inputs"]["diagnostic_mode"]
     assert choice["type"] == "choice"
     assert choice["default"] == "catalog"
     assert choice["options"] == ["catalog", "ca_compare"]
+    role_input = workflow["on"]["workflow_dispatch"]["inputs"]["expected_scheduler_role"]
+    assert role_input["required"] == "false"
     assert workflow["permissions"] == {"contents": "read"}
     job = workflow["jobs"]["inspect"]
     assert job["if"] == "github.ref == 'refs/heads/main' && github.ref_protected"
@@ -46,15 +49,14 @@ def test_trigger_permissions_and_secret_scope(workflow):
         "DATABASE_URL": "${{ secrets.DATABASE_URL }}",
         "PROJECT_FINGERPRINT": "${{ secrets.SUPABASE_PROJECT_FINGERPRINT }}",
         "DIAGNOSTIC_MODE": "${{ inputs.diagnostic_mode }}",
-        "PROJECT_CA_PEM_B64": (
-            "${{ inputs.diagnostic_mode == 'ca_compare' && secrets.SUPABASE_PROJECT_CA_PEM_B64 || '' }}"
-        ),
+        "EXPECTED_SCHEDULER_ROLE": "${{ inputs.expected_scheduler_role }}",
+        "PROJECT_CA_PEM_B64": "${{ secrets.SUPABASE_PROJECT_CA_PEM_B64 }}",
     }
     assert "2>/dev/null" in diagnostic["run"].splitlines()[0]
 
 
 @pytest.fixture
-def run_preflight(workflow, monkeypatch, capsys, tmp_path):
+def run_preflight(workflow, monkeypatch, capsys, tmp_path, certificates):
     script = workflow["jobs"]["inspect"]["steps"][-1]["run"]
     code = compile("\n".join(script.splitlines()[1:-1]), str(WORKFLOW), "exec")
     monkeypatch.setattr(sys, "path", sys.path.copy())
@@ -68,23 +70,47 @@ def run_preflight(workflow, monkeypatch, capsys, tmp_path):
         read_only="on",
         catalog=None,
         mode="catalog",
-        ca="",
+        ca=None,
+        expected_role="",
+        policies=(),
         resolver=None,
         interrupted=False,
     ):
+        if ca is None:
+            ca = encode_ca(certificates["project"])
         monkeypatch.setenv("DATABASE_URL", url)
         monkeypatch.setenv("PROJECT_FINGERPRINT", fingerprint)
         monkeypatch.setenv("DIAGNOSTIC_MODE", mode)
         monkeypatch.setenv("PROJECT_CA_PEM_B64", ca)
+        monkeypatch.setenv("EXPECTED_SCHEDULER_ROLE", expected_role)
         monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
         monkeypatch.setattr("signal.signal", MagicMock())
         if resolver is None:
-            resolver = MagicMock(side_effect=AssertionError("unexpected DNS lookup"))
+            resolver = fake_dns()
         monkeypatch.setattr(socket, "getaddrinfo", resolver)
         conn = MagicMock()
-        conn.execute.return_value.fetchone.side_effect = [(read_only,), catalog]
-        connect = MagicMock(side_effect=connection_error)
-        connect.return_value.__enter__.return_value = conn
+        conn.execute.return_value.fetchone.side_effect = [
+            (read_only,),
+            ("postgres", "postgres", "postgres"),
+            catalog,
+        ]
+        conn.execute.return_value.fetchall.return_value = list(policies)
+        connect_return = MagicMock()
+        connect_return.__enter__.return_value = conn
+        captured_ca = {}
+
+        def connect_side_effect(**kwargs):
+            ca_path = kwargs.get("sslrootcert")
+            if ca_path and ca_path != "system":
+                captured_ca["bytes"] = Path(ca_path).read_bytes()
+            if callable(connection_error):
+                return connection_error(**kwargs)
+            if isinstance(connection_error, BaseException):
+                raise connection_error
+            return connect_return
+
+        connect = MagicMock(side_effect=connect_side_effect)
+        connect.captured_ca = captured_ca
         monkeypatch.setattr(psycopg, "connect", connect)
         with pytest.raises(SystemExit) as exit_status:
             exec(code, {})
@@ -157,8 +183,12 @@ def test_rejects_before_connect(run_preflight, url, fingerprint, status):
         (SHARED, f"custom_role.{PROJECT}", "6543", "shared_transaction_pooler"),
     ],
 )
-def test_verified_endpoint_connects_read_only(run_preflight, host, user, port, endpoint_type):
-    status, result, connect, conn = run_preflight(dsn(host, user, port, "?sslmode=disable"))
+def test_verified_endpoint_connects_read_only(
+    run_preflight, certificates, tmp_path, host, user, port, endpoint_type
+):
+    status, result, connect, conn = run_preflight(
+        dsn(host, user, port, "?sslmode=disable"), expected_role="postgres"
+    )
     assert status == 0
     assert result["project_match"] is True
     assert result["connection_error"] is None
@@ -166,14 +196,28 @@ def test_verified_endpoint_connects_read_only(run_preflight, host, user, port, e
     assert result["libpq_version"] == psycopg.pq.version()
     assert result["transaction_read_only"] is True
     assert result["table_exists"] is False
-    connect.assert_called_once_with(
+    assert result["database_name"] == "postgres"
+    assert result["effective_database_role"] == "postgres"
+    assert result["login_role"] == "postgres"
+    assert result["scheduler_role_match"] is True
+    assert result["table_owner"] == "not_applicable"
+    assert result["rls_policy_assessment"] == "not_applicable"
+    assert result["rls_policies"] == []
+    connect.assert_called_once()
+    params = connect.call_args.kwargs
+    ca_path = Path(params.pop("sslrootcert"))
+    assert connect.captured_ca["bytes"] == certificates["project"]
+    assert ca_path.parent.parent == tmp_path
+    assert not ca_path.exists()
+    assert params == dict(
         host=host,
+        hostaddr="192.0.2.1",
+        target_session_attrs="any",
         user=user,
         port=port,
         password=PASSWORD,
         dbname="postgres",
         sslmode="verify-full",
-        sslrootcert="system",
         gssencmode="disable",
         connect_timeout=5,
         autocommit=True,
@@ -186,9 +230,10 @@ def test_verified_endpoint_connects_read_only(run_preflight, host, user, port, e
         "SET LOCAL lock_timeout = '1s'",
         "SHOW transaction_read_only",
     ]
-    assert len(statements) == 6
-    assert statements[4].startswith("SELECT") and "FROM pg_class" in statements[4]
-    assert statements[5] == "ROLLBACK"
+    assert len(statements) == 7
+    assert statements[4] == "SELECT current_database(), current_user, session_user"
+    assert statements[5].startswith("SELECT") and "FROM pg_class" in statements[5]
+    assert statements[6] == "ROLLBACK"
 
 
 def test_connection_error_masks_sensitive_details(run_preflight):
@@ -438,7 +483,8 @@ def fake_dns():
 @pytest.mark.parametrize(
     "kind", ["missing", "bad_base64", "bad_pem", "bad_der", "leaf", "extra_pem", "trailing_der"]
 )
-def test_invalid_project_ca_fails_before_dns_or_connection(run_preflight, certificates, kind):
+@pytest.mark.parametrize("mode", ["catalog", "ca_compare"])
+def test_invalid_project_ca_fails_before_dns_or_connection(run_preflight, certificates, kind, mode):
     pem = certificates["project"]
     der = base64.b64decode(b"".join(pem.splitlines()[1:-1]))
     ca = {
@@ -455,10 +501,11 @@ def test_invalid_project_ca_fails_before_dns_or_connection(run_preflight, certif
         ),
     }[kind]
     resolver = fake_dns()
-    code, result, connect, _ = run_preflight(dsn(), mode="ca_compare", ca=ca, resolver=resolver)
+    code, result, connect, _ = run_preflight(dsn(), mode=mode, ca=ca, resolver=resolver)
     assert code == 1
     assert result["policy_review_status"] == "invalid_project_ca"
-    assert all(row["status"] == "not_attempted" for row in result["ca_comparison"].values())
+    if mode == "ca_compare":
+        assert all(row["status"] == "not_attempted" for row in result["ca_comparison"].values())
     resolver.assert_not_called()
     connect.assert_not_called()
 
@@ -632,14 +679,73 @@ def test_ca_comparison_does_not_leak_to_runner_outputs(
     assert not list(tmp_path.glob("preflight-ca-*"))
 
 
-def test_catalog_ignores_ca_and_preserves_single_readonly_connection(run_preflight):
-    code, result, connect, conn = run_preflight(dsn(), ca="invalid")
+def test_catalog_checks_expected_scheduler_role_and_includes_policy_details(run_preflight):
+    policy = (
+        "cooldown scheduler access",
+        True,
+        ["job_radar_scheduler"],
+        "ALL",
+        "true",
+        "true",
+        True,
+    )
+    code, result, connect, conn = run_preflight(
+        dsn(),
+        expected_role="postgres",
+        catalog=(True, "postgres", True, True, True, True, True),
+        policies=[policy],
+    )
     assert code == 0
-    assert "ca_comparison" not in result
-    assert result["transaction_read_only"] is True
-    assert connect.call_args.kwargs["sslrootcert"] == "system"
+    assert result["scheduler_role_match"] is True
+    assert result["table_owner"] == "postgres"
+    assert result["rls_enabled"] is True
+    assert result["rls_active_for_effective_role"] is True
+    assert result["rls_policy_assessment"] == "review_required"
+    assert result["select_granted"] is True
+    assert result["insert_granted"] is True
+    assert result["update_granted"] is True
+    assert result["rls_policies"] == [
+        {
+            "name": "cooldown scheduler access",
+            "permissive": True,
+            "roles": ["job_radar_scheduler"],
+            "command": "ALL",
+            "using": "true",
+            "with_check": "true",
+            "applies_to_effective_role": True,
+        }
+    ]
+    assert connect.call_args.kwargs["sslmode"] == "verify-full"
     assert conn.execute.call_args_list[0].args == ("BEGIN READ ONLY",)
     assert conn.execute.call_args_list[-1].args == ("ROLLBACK",)
+
+
+def test_scheduler_role_mismatch_is_explicit(run_preflight):
+    code, result, _, _ = run_preflight(dsn(), expected_role="job_radar_scheduler")
+    assert code == 1
+    assert result["policy_review_status"] == "scheduler_role_mismatch"
+    assert result["effective_database_role"] == "postgres"
+    assert result["login_role"] == "postgres"
+    assert result["scheduler_role_match"] is False
+
+
+def test_catalog_without_expected_scheduler_role_is_reported_unverified(run_preflight):
+    code, result, _, conn = run_preflight(dsn())
+    assert code == 1
+    assert result["policy_review_status"] == "scheduler_role_unverified"
+    assert result["scheduler_role_match"] == "unknown"
+    assert conn.execute.call_args_list[-1].args == ("ROLLBACK",)
+
+
+def test_catalog_requires_valid_project_ca_before_dns_or_connection(run_preflight):
+    resolver = MagicMock()
+    code, result, connect, _ = run_preflight(
+        dsn(), mode="catalog", ca="not+base64!", resolver=resolver
+    )
+    assert code == 1
+    assert result["policy_review_status"] == "invalid_project_ca"
+    resolver.assert_not_called()
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize("offset", [-3600, 259200])
