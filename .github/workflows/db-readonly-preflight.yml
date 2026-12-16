@@ -11,6 +11,11 @@ on:
         options:
           - catalog
           - ca_compare
+      expected_scheduler_role:
+        description: Optional verified PostgreSQL current_user for the production scheduler
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -42,8 +47,8 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PROJECT_FINGERPRINT: ${{ secrets.SUPABASE_PROJECT_FINGERPRINT }}
           DIAGNOSTIC_MODE: ${{ inputs.diagnostic_mode }}
-          PROJECT_CA_PEM_B64: >-
-            ${{ inputs.diagnostic_mode == 'ca_compare' && secrets.SUPABASE_PROJECT_CA_PEM_B64 || '' }}
+          EXPECTED_SCHEDULER_ROLE: ${{ inputs.expected_scheduler_role }}
+          PROJECT_CA_PEM_B64: ${{ secrets.SUPABASE_PROJECT_CA_PEM_B64 }}
         run: |
           .venv/bin/python -I -S - 2>/dev/null <<'PY'
           import base64
@@ -61,6 +66,7 @@ jobs:
           import sys
           import tempfile
           import time
+          from contextlib import ExitStack, contextmanager
           from pathlib import Path
 
           logging.disable(logging.CRITICAL)
@@ -177,22 +183,38 @@ jobs:
               outcome["status"] = "connected"
               return True
 
+          @contextmanager
+          def project_ca_file(pem):
+              with tempfile.TemporaryDirectory(
+                  dir=os.environ["RUNNER_TEMP"], prefix="preflight-ca-"
+              ) as directory:
+                  with tempfile.NamedTemporaryFile(
+                      dir=directory, suffix=".pem", delete=False
+                  ) as certificate:
+                      certificate.write(pem)
+                  yield certificate.name
+
+          def resolve_one_address(params):
+              try:
+                  addresses = socket.getaddrinfo(
+                      params["host"],
+                      params["port"],
+                      type=socket.SOCK_STREAM,
+                      proto=socket.IPPROTO_TCP,
+                  )
+              except OSError:
+                  return None
+              return addresses[0][4][0] if addresses else None
+
           def compare_ca(params, pem, outcomes):
               # Resolve once and preserve the original host for verify-full. One
               # numeric hostaddr prevents psycopg from retrying other DNS results.
-              try:
-                  addresses = socket.getaddrinfo(
-                      params["host"], params["port"], type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
-                  )
-              except OSError:
+              address = resolve_one_address(params)
+              if address is None:
                   return "ca_resolution_failed"
-              if not addresses:
-                  return "ca_resolution_failed"
-              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="preflight-ca-") as directory:
-                  with tempfile.NamedTemporaryFile(dir=directory, suffix=".pem", delete=False) as certificate:
-                      certificate.write(pem)
-                  common = dict(params, hostaddr=addresses[0][4][0], target_session_attrs="any")
-                  for mode, root in (("system", "system"), ("project", certificate.name)):
+              with project_ca_file(pem) as certificate:
+                  common = dict(params, hostaddr=address, target_session_attrs="any")
+                  for mode, root in (("system", "system"), ("project", certificate)):
                       if not compare_connection(dict(common, sslrootcert=root), mode, outcomes):
                           return "cleanup_failed"
               if all(outcome["status"] == "connected" for outcome in outcomes.values()):
@@ -210,22 +232,30 @@ jobs:
           result = {
               "connection_ok": False,
               "connection_error": None,
+              "database_name": "unknown",
+              "effective_database_role": "unknown",
+              "login_role": "unknown",
+              "scheduler_role_match": "unknown",
               "endpoint_type": "unknown",
               "libpq_version": None,
               "transaction_read_only": "unknown",
               "project_match": "unknown",
               "table_exists": "unknown",
               "schema_matches": "unknown",
+              "table_owner": "unknown",
               "rls_enabled": "unknown",
               "rls_active_for_effective_role": "unknown",
+              "rls_policy_assessment": "unknown",
               "select_granted": "unknown",
               "insert_granted": "unknown",
               "update_granted": "unknown",
+              "rls_policies": [],
               "policy_review_status": "invalid_fingerprint",
           }
           expected = os.environ.pop("PROJECT_FINGERPRINT", "")
           url = os.environ.pop("DATABASE_URL", "")
           ca_encoded = os.environ.pop("PROJECT_CA_PEM_B64", "")
+          expected_scheduler_role = os.environ.pop("EXPECTED_SCHEDULER_ROLE", "").strip()
           mode = os.environ.pop("DIAGNOSTIC_MODE", "catalog")
           phase = "invalid_diagnostic_mode"
           try:
@@ -281,16 +311,26 @@ jobs:
               result["endpoint_type"] = endpoint_type
               result["libpq_version"] = psycopg.pq.version()
               params.update(
-                  host=host, port=port, sslmode="verify-full", sslrootcert="system",
+                  host=host, port=port, sslmode="verify-full",
                   gssencmode="disable", connect_timeout=5,
               )
+              phase = "invalid_project_ca"
+              pem = validate_project_ca(ca_encoded)
+              phase = "ca_setup_or_cleanup_failed"
+              signal.signal(signal.SIGTERM, stop_on_termination)
               if mode == "ca_compare":
-                  phase = "invalid_project_ca"
-                  pem = validate_project_ca(ca_encoded)
-                  phase = "ca_setup_or_cleanup_failed"
-                  signal.signal(signal.SIGTERM, stop_on_termination)
                   phase = compare_ca(params, pem, result["ca_comparison"])
                   finish(result, phase)
+              address = resolve_one_address(params)
+              if address is None:
+                  phase = "ca_resolution_failed"
+                  raise ValueError()
+              params.update(
+                  hostaddr=address,
+                  target_session_attrs="any",
+              )
+              catalog_ca = ExitStack()
+              params["sslrootcert"] = catalog_ca.enter_context(project_ca_file(pem))
               phase = "connection_failed"
               try:
                   connection = psycopg.connect(**params, autocommit=True, prepare_threshold=None)
@@ -308,10 +348,18 @@ jobs:
                       result["transaction_read_only"] = readonly
                       if not readonly:
                           raise RuntimeError()
+                      identity = conn.execute(
+                          "SELECT current_database(), current_user, session_user"
+                      ).fetchone()
+                      result["database_name"], result["effective_database_role"], result["login_role"] = identity
+                      if expected_scheduler_role:
+                          result["scheduler_role_match"] = (
+                              result["effective_database_role"] == expected_scheduler_role
+                          )
                       phase = "catalog_check_failed"
                       row = conn.execute("""
                           SELECT c.relkind = 'r'
-                              AND to_regclass('workday_host_cooldowns') = c.oid
+                              AND to_regclass('public.workday_host_cooldowns') = c.oid
                               AND h.atttypid = 'varchar'::regtype AND h.atttypmod = 257
                               AND h.attnotnull AND h.attgenerated = ''
                               AND d.atttypid = 'float8'::regtype AND d.attnotnull
@@ -327,6 +375,7 @@ jobs:
                                     AND p.convalidated AND NOT p.condeferrable
                                     AND i.indisvalid AND i.indisready
                               ),
+                              pg_get_userbyid(c.relowner),
                               c.relrowsecurity, row_security_active(c.oid),
                               has_schema_privilege(n.oid, 'USAGE')
                                 AND has_column_privilege(c.oid, h.attnum, 'SELECT')
@@ -335,8 +384,7 @@ jobs:
                                 AND has_column_privilege(c.oid, h.attnum, 'INSERT')
                                 AND has_column_privilege(c.oid, d.attnum, 'INSERT'),
                               has_schema_privilege(n.oid, 'USAGE')
-                                AND has_column_privilege(c.oid, d.attnum, 'UPDATE'),
-                              EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid)
+                                AND has_column_privilege(c.oid, d.attnum, 'UPDATE')
                           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                           LEFT JOIN pg_attribute h ON h.attrelid = c.oid AND h.attname = 'host'
                             AND h.attnum > 0 AND NOT h.attisdropped
@@ -346,22 +394,46 @@ jobs:
                           WHERE n.nspname = 'public' AND c.relname = 'workday_host_cooldowns'
                           """).fetchone()
                       result["table_exists"] = row is not None
-                      keys = ("schema_matches", "rls_enabled", "rls_active_for_effective_role",
+                      keys = ("schema_matches", "table_owner", "rls_enabled", "rls_active_for_effective_role",
                               "select_granted", "insert_granted", "update_granted")
                       if row is None:
                           result.update(dict.fromkeys(keys, "not_applicable"))
-                          result["policy_review_status"] = "not_applicable"
+                          result["rls_policy_assessment"] = "not_applicable"
                       else:
-                          result.update(zip(keys, map(bool, row[:6]), strict=True))
-                          if not row[1]:
-                              policy = "rls_disabled"
-                          elif not row[2]:
-                              policy = "rls_not_active_for_role"
-                          elif row[6]:
-                              policy = "review_required"
+                          result.update(zip(keys, (bool(row[0]), row[1], *map(bool, row[2:7])), strict=True))
+                          policies = conn.execute("""
+                              SELECT policyname, permissive, roles, cmd, qual, with_check,
+                                     EXISTS (
+                                       SELECT 1
+                                       FROM unnest(roles) AS policy_role(role_name)
+                                       WHERE lower(role_name) = 'public'
+                                          OR pg_has_role(current_user, role_name, 'member')
+                                     ) AS applies_to_effective_role
+                              FROM pg_policies
+                              WHERE schemaname = 'public'
+                                AND tablename = 'workday_host_cooldowns'
+                              ORDER BY policyname
+                              """).fetchall()
+                          result["rls_policies"] = [
+                              {
+                                  "name": policy[0],
+                                  "permissive": policy[1],
+                                  "roles": policy[2],
+                                  "command": policy[3],
+                                  "using": policy[4],
+                                  "with_check": policy[5],
+                                  "applies_to_effective_role": policy[6],
+                              }
+                              for policy in policies
+                          ]
+                          if not row[2]:
+                              result["rls_policy_assessment"] = "rls_disabled"
+                          elif not row[3]:
+                              result["rls_policy_assessment"] = "rls_not_active_for_role"
+                          elif any(policy[6] for policy in policies):
+                              result["rls_policy_assessment"] = "review_required"
                           else:
-                              policy = "default_deny"
-                          result["policy_review_status"] = policy
+                              result["rls_policy_assessment"] = "default_deny"
                   finally:
                       try:
                           conn.execute("ROLLBACK")
@@ -369,7 +441,18 @@ jobs:
                           phase = "cleanup_failed"
                           raise
               phase = "complete"
+              if mode == "catalog":
+                  if not expected_scheduler_role:
+                      phase = "scheduler_role_unverified"
+                  elif result["scheduler_role_match"] is not True:
+                      phase = "scheduler_role_mismatch"
           except Exception:
               pass
+          finally:
+              try:
+                  if "catalog_ca" in locals():
+                      catalog_ca.close()
+              except Exception:
+                  phase = "ca_setup_or_cleanup_failed"
           finish(result, phase)
           PY
