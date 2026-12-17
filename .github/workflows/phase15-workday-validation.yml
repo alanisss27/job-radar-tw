@@ -1,0 +1,97 @@
+name: Phase 1.5 bounded Workday validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: "Full reviewed validation commit SHA"
+        required: true
+        type: string
+      cooldown_snapshot_json:
+        description: "Fresh read-only snapshot with captured_at and all three configured host expirations"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase15-workday-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/phase1a-integrate-main-d364c36' && github.sha == inputs.reviewed_sha && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require exact execution ref
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF" != 'refs/heads/phase1a-integrate-main-d364c36' ]; then
+            echo '::error::Unexpected execution ref'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          enable-cache: false
+
+      - run: uv sync --frozen
+
+      - name: Provision private matching preferences
+        id: preferences
+        shell: bash
+        env:
+          PREFERENCES_YAML: ${{ secrets.PREFERENCES_YAML }}
+        run: |
+          if [[ -z "${PREFERENCES_YAML:-}" ]]; then
+            echo "::error::PREFERENCES_YAML is required to apply the existing candidate gate."
+            exit 1
+          fi
+          umask 077
+          preferences_file="$(mktemp "${RUNNER_TEMP}/job-radar-preferences.XXXXXX")"
+          printf '%s\n' "$PREFERENCES_YAML" > "$preferences_file"
+          uv run --frozen python - "$preferences_file" <<'PY'
+          import sys
+          from pathlib import Path
+          from job_monitor.config import load_preferences
+          try:
+              load_preferences(Path(sys.argv[1]))
+          except Exception:
+              sys.exit("Invalid PREFERENCES_YAML; correct the existing secret.")
+          PY
+          printf 'PREFERENCES_CONFIG=%s\n' "$preferences_file" >> "$GITHUB_ENV"
+
+      - name: Write cooldown snapshot to runner temp
+        env:
+          COOLDOWN_SNAPSHOT_JSON: ${{ inputs.cooldown_snapshot_json }}
+        run: |
+          umask 077
+          printf '%s\n' "$COOLDOWN_SNAPSHOT_JSON" > "$RUNNER_TEMP/workday-cooldowns.json"
+
+      - name: Run capped validation
+        id: validate
+        run: >-
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" PREFERENCES_CONFIG="$PREFERENCES_CONFIG"
+          .venv/bin/python scripts/phase15_workday_validation.py
+          --cooldown-snapshot-file "$RUNNER_TEMP/workday-cooldowns.json"
+          --output "$RUNNER_TEMP/phase15-workday-report.json"
+
+      - name: Publish sanitized report artifact
+        if: always() && steps.validate.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: phase15-workday-validation
+          path: ${{ runner.temp }}/phase15-workday-report.json
+          if-no-files-found: error
+          retention-days: 7
