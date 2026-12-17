@@ -11,15 +11,29 @@ from job_monitor.sources import (
     WorkdayDeferredError,
     WorkdayRequestController,
 )
-from scripts.phase15_workday_validation import (
-    BudgetedClient,
-    CooldownEvidenceError,
-    MAX_PHYSICAL_REQUESTS,
-    SnapshotCooldownStore,
-    ValidationBudget,
-    ValidationBudgetExceeded,
-    _load_cooldown_snapshot,
-)
+
+
+def _load_harness():
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "phase15_workday_validation.py"
+    spec = spec_from_file_location("phase15_workday_validation", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load Workday validation harness from {path}")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+harness = _load_harness()
+BudgetedClient = harness.BudgetedClient
+CooldownEvidenceError = harness.CooldownEvidenceError
+MAX_PHYSICAL_REQUESTS = harness.MAX_PHYSICAL_REQUESTS
+SnapshotCooldownStore = harness.SnapshotCooldownStore
+ValidationBudget = harness.ValidationBudget
+ValidationBudgetExceeded = harness.ValidationBudgetExceeded
+_load_cooldown_snapshot = harness._load_cooldown_snapshot
 
 
 def test_budget_exhaustion_occurs_before_the_next_physical_request():
@@ -133,8 +147,6 @@ def test_partial_inventory_retains_successfully_captured_jobs():
 
 
 async def test_redirect_and_wrong_host_cannot_escape_budget():
-    from scripts.phase15_workday_validation import HOSTS
-
     seen = []
 
     def redirect(request):
@@ -143,7 +155,7 @@ async def test_redirect_and_wrong_host_cannot_escape_budget():
 
     budget = ValidationBudget()
     budget.current_company = "adventhealth"
-    host = HOSTS[budget.current_company]
+    host = harness.HOSTS[budget.current_company]
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(redirect), follow_redirects=True
     ) as raw:
@@ -156,21 +168,17 @@ async def test_redirect_and_wrong_host_cannot_escape_budget():
 
 
 async def test_cohort_stops_on_second_cooldown(monkeypatch):
-    from scripts.phase15_workday_validation import HOSTS, validate
-
     async def reject(*args, **kwargs):
         pytest.fail("unexpected transmission")
 
     monkeypatch.setattr(httpx.AsyncClient, "send", reject)
-    result = await validate(dict.fromkeys(HOSTS.values(), time.time() + 600))
+    result = await harness.validate(dict.fromkeys(harness.HOSTS.values(), time.time() + 600))
     assert result["physical_http_attempts_total"] == 0
     assert not result["live_requests_performed"]
     assert len(result["affected_hosts"]) == len(result["employers"]) == 2
 
 
 async def test_mock_cohort_preserves_listing_on_detail_failure(monkeypatch):
-    from scripts import phase15_workday_validation as harness
-
     real = httpx.AsyncClient
 
     def respond(request):
@@ -235,10 +243,9 @@ def test_workflow_is_manual_and_isolated():
 def test_synthetic_snapshot_contract(tmp_path):
     import json
     from datetime import UTC, datetime, timedelta
-    from scripts.phase15_workday_validation import HOSTS
 
     path = tmp_path / "snapshot.json"
-    hosts = set(HOSTS.values())
+    hosts = set(harness.HOSTS.values())
     now = datetime.now(UTC)
     values = dict.fromkeys(hosts, 0)
 
@@ -263,11 +270,9 @@ def test_synthetic_snapshot_contract(tmp_path):
 
 @pytest.mark.parametrize("name", ["DATABASE_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"])
 async def test_validation_rejects_credentials(monkeypatch, name):
-    from scripts.phase15_workday_validation import validate
-
     monkeypatch.setenv(name, "synthetic")
     with pytest.raises(ValueError, match="isolated settings"):
-        await validate({})
+        await harness.validate({})
 
 
 @pytest.fixture
