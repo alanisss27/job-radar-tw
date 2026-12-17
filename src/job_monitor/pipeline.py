@@ -22,7 +22,7 @@ from .clinical_support import quality_support_evidence, quality_support_title
 from .eligibility import candidate_rejections
 from .diagnostics import DecisionDiagnostics
 from .transferable_operations import PROFILE as OPERATIONS_PROFILE
-from .models import CompanyConfig, MatchedJob, MatchResult, ParsedJob, RawJob
+from .models import AtsType, CompanyConfig, MatchedJob, MatchResult, ParsedJob, RawJob
 from .notifier import (
     TelegramNotifier,
     render_failure_alert,
@@ -31,12 +31,22 @@ from .notifier import (
 )
 from .resume import load_resume
 from .schedule import local_run_key, notification_delay
-from .sources import SourceRunner
+from .sources import (
+    InventoryStatus,
+    SourceError,
+    SourceInventory,
+    SourceRunner,
+    WorkdayDeferredError,
+    WorkdayRequestController,
+)
 from .storage import PERSIST_CHUNK_SIZE, JobIndexRow, JobPlan, MatchDecision, Storage
 
 logger = logging.getLogger(__name__)
 
 PERSIST_PROGRESS_INTERVAL = 1000
+WORKDAY_DETAIL_BUDGET = 30
+WORKDAY_SCAN_DETAIL_BUDGET = 60
+WORKDAY_DETAIL_ATTEMPTS_PER_LISTING = 2
 
 
 def _supports_batch_persistence(storage: Storage) -> bool:
@@ -120,6 +130,20 @@ class RunReport:
     run_key: str
     sources_attempted: int = 0
     sources_succeeded: int = 0
+    sources_deferred: int = 0
+    sources_complete: int = 0
+    sources_verified_empty: int = 0
+    sources_partial: int = 0
+    sources_indeterminate: int = 0
+    sources_failed: int = 0
+    listing_ids_recovered: int = 0
+    detail_requests_attempted: int = 0
+    detail_requests_succeeded: int = 0
+    detail_requests_failed: int = 0
+    detail_requests_deferred: int = 0
+    source_inventory: dict[str, dict] = field(default_factory=dict)
+    inventory_scopes: dict[str, str] = field(default_factory=dict)
+    workday_request_attempts: dict[str, int] = field(default_factory=dict)
     jobs_fetched: int = 0
     jobs_new: int = 0
     jobs_changed: int = 0
@@ -143,6 +167,11 @@ class RunReport:
     def stats(self) -> dict:
         stats = {key: value for key, value in self.__dict__.items() if isinstance(value, int)}
         stats["scan_outcome"] = self.scan_outcome
+        if self.source_inventory:
+            stats["source_inventory"] = self.source_inventory
+            stats["inventory_scopes"] = self.inventory_scopes
+        if self.workday_request_attempts:
+            stats["workday_request_attempts"] = self.workday_request_attempts
         if self.schedule is not None:
             stats["schedule"] = self.schedule
         if self.diagnostics is not None:
@@ -158,6 +187,12 @@ class RunReport:
             "count_scope": "current_invocation",
             "sources_attempted": self.sources_attempted,
             "sources_succeeded": self.sources_succeeded,
+            "sources_deferred": self.sources_deferred,
+            "sources_complete": self.sources_complete,
+            "sources_verified_empty": self.sources_verified_empty,
+            "sources_partial": self.sources_partial,
+            "sources_indeterminate": self.sources_indeterminate,
+            "sources_failed": self.sources_failed,
             "individual_notifications_sent": self.notifications,
         }
 
@@ -249,6 +284,7 @@ class SourceFetchResult:
     raw_jobs: list[RawJob]
     warnings: list[dict[str, str]] = field(default_factory=list)
     error: Exception | None = None
+    inventory: SourceInventory | None = None
 
 
 async def _try_send_notification(
@@ -274,6 +310,15 @@ async def _fetch_company_source(
     context: CompanyRunContext,
 ) -> SourceFetchResult:
     try:
+        if hasattr(runner, "fetch_inventory"):
+            inventory = await runner.fetch_inventory(context.company)
+            return SourceFetchResult(
+                context,
+                inventory.jobs,
+                inventory.warnings,
+                inventory.error if inventory.status is InventoryStatus.FAILED else None,
+                inventory,
+            )
         if hasattr(runner, "fetch_with_warnings"):
             raw_jobs, warnings = await runner.fetch_with_warnings(context.company)
         else:  # compatibility for lightweight test/dry-run runners
@@ -281,6 +326,89 @@ async def _fetch_company_source(
         return SourceFetchResult(context=context, raw_jobs=raw_jobs, warnings=warnings)
     except Exception as exc:
         return SourceFetchResult(context=context, raw_jobs=[], error=exc)
+
+
+def _preliminary_discovery(raw, company, profiles, preferences, resume, settings, candidate):
+    parsed = parse_job(raw)
+    return [
+        match_job(
+            parsed,
+            profiles[name],
+            preferences,
+            resume,
+            visa_sponsorship_required=settings.visa_sponsorship_required,
+            company_visa_support=company.visa_support,
+            candidate=candidate,
+            company_ndx_member=company.ndx_member,
+        )
+        for name in _discovery_profiles(company, profiles)
+    ]
+
+
+async def _workday_listing_detail(
+    runner, company, raw, previous, budget, report, candidate_gate
+) -> tuple[RawJob, bool, int]:
+    listing_hash = raw.content_hash
+    state = previous.metadata.get("workday_inventory", {}) if previous else {}
+    if state.get("listing_hash") != listing_hash:
+        state = {"listing_hash": listing_hash, "attempts": 0, "detail": "pending"}
+        prior_listing = previous.metadata.get("workday") if previous else None
+        if (
+            isinstance(prior_listing, dict)
+            and not previous.metadata.get("workday_inventory")
+            and not company.ats_config.get("validate_location_facets")
+            and any(previous.metadata.get("active_status_evidence", {}).values())
+            and previous.description_raw
+            and previous.description_raw != raw.description_raw
+        ):
+            listing = raw.metadata["workday"]
+            fields = ("title", "externalPath", "locationsText", "bulletFields")
+            if all(prior_listing.get(key) == listing.get(key) for key in fields) and (
+                not raw.metadata.get("eligibility")
+                or all(
+                    previous.metadata.get("eligibility", {}).get(key) == value
+                    for key, value in raw.metadata["eligibility"].items()
+                )
+            ):
+                return previous.model_copy(update={"fetched_at": raw.fetched_at}), False, budget
+    if state["detail"] == "complete":
+        return previous.model_copy(update={"fetched_at": raw.fetched_at}), False, budget
+    if state["detail"] == "pending" and not candidate_gate(raw):
+        state = {**state, "detail": "not_selected"}
+    needs_detail = state["detail"] in {"pending", "failed"}
+    if needs_detail and budget and state["attempts"] < WORKDAY_DETAIL_ATTEMPTS_PER_LISTING:
+        try:
+            raw = await runner.hydrate_candidate(company, raw)
+        except WorkdayDeferredError:
+            report.detail_requests_deferred += 1
+            budget = 0
+        except (SourceError, httpx.HTTPError, ValueError, TypeError) as exc:
+            report.detail_requests_attempted += 1
+            report.detail_requests_failed += 1
+            budget -= 1
+            state = {**state, "detail": "failed", "attempts": state["attempts"] + 1}
+            logger.warning(
+                "Workday detail unavailable company=%s error_type=%s",
+                company.slug,
+                type(exc).__name__,
+            )
+        else:
+            report.detail_requests_attempted += 1
+            report.detail_requests_succeeded += 1
+            budget -= 1
+            state = {**state, "detail": "complete", "attempts": state["attempts"] + 1}
+    hold = state["detail"] in {"pending", "failed"} or (
+        company.ats_config.get("validate_location_facets") and state["detail"] != "complete"
+    )
+    raw = raw.model_copy(
+        update={
+            "metadata": {**raw.metadata, "workday_inventory": state},
+            "description_raw": previous.description_raw
+            if hold and previous
+            else raw.description_raw,
+        }
+    )
+    return raw, bool(hold), budget
 
 
 def _qualifies_for_immediate_notification(
@@ -465,6 +593,7 @@ async def run_pipeline(
     report.run_key = key
     diagnostics = DecisionDiagnostics()
     diagnostics_complete = False
+    workday = None
     if not dry_run and not settings.database_url:
         raise ValueError("DATABASE_URL is required outside dry-run")
     resume = load_resume(
@@ -489,8 +618,19 @@ async def run_pipeline(
             follow_redirects=True,
             headers={"User-Agent": "JobRadarTW/0.1"},
         ) as client:
+            workday = WorkdayRequestController(
+                settings.workday_min_interval_seconds,
+                cooldown_seconds=settings.workday_cooldown_seconds,
+                breaker_threshold=settings.workday_breaker_threshold,
+                storage=storage,
+            )
             runner = SourceRunner(client, settings.max_concurrency)
+            runner.workday_controller = workday
             active_status_cache: dict[str, ActiveStatus] = {}
+
+            async def verify_job_status(raw: RawJob) -> ActiveStatus | None:
+                return await verify_if_actionable(True, raw, client, active_status_cache)
+
             notifier = None
             if (
                 settings.telegram_bot_token
@@ -517,24 +657,64 @@ async def run_pipeline(
                 *(_fetch_company_source(runner, context) for context in source_contexts)
             )
 
+            partial_inventory_fetched = False
+            scan_detail_budget = WORKDAY_SCAN_DETAIL_BUDGET
             for source_result in source_results:
                 if storage:
                     storage.assert_active_run(run_id)
                 company = source_result.context.company
                 company_id = source_result.context.company_id
                 baseline = source_result.context.baseline
+                inventory = source_result.inventory or SourceInventory(source_result.raw_jobs)
+                if source_result.error is not None and source_result.inventory is None:
+                    inventory.interrupt(source_result.error)
+                count = len({raw.stable_external_id for raw in inventory.jobs})
+                report.listing_ids_recovered += count
+                status_counter = {
+                    InventoryStatus.COMPLETE: "sources_complete",
+                    InventoryStatus.EMPTY: "sources_verified_empty",
+                    InventoryStatus.PARTIAL: "sources_partial",
+                    InventoryStatus.INDETERMINATE: "sources_indeterminate",
+                    InventoryStatus.FAILED: "sources_failed",
+                }[inventory.status]
+                setattr(report, status_counter, getattr(report, status_counter) + 1)
+                source_diagnostics = {
+                    "status": inventory.status,
+                    "reason": _safe_error(inventory.error, settings)
+                    if inventory.error
+                    else inventory.reason,
+                    "listing_ids_recovered": count,
+                    "closure": "withheld",
+                    "closure_reason": "listing completeness or comparable scope unverified",
+                }
+                report.source_inventory[company.slug] = source_diagnostics
                 if source_result.error is not None:
-                    logger.exception(
-                        "Source failed: %s", company.slug, exc_info=source_result.error
-                    )
+                    error_message = _safe_error(source_result.error, settings)
+                    if isinstance(source_result.error, WorkdayDeferredError):
+                        report.sources_deferred += 1
+                        logger.warning("Source deferred: %s: %s", company.slug, error_message)
+                        report.errors.append(
+                            {
+                                "company": company.slug,
+                                "error": error_message,
+                                "kind": "workday_deferred",
+                                "coverage": "unavailable",
+                            }
+                        )
+                        continue
+                    logger.error("Source failed: %s: %s", company.slug, error_message)
                     report.errors.append(
-                        {"company": company.slug, "error": str(source_result.error)[:500]}
+                        {
+                            "company": company.slug,
+                            "error": error_message,
+                            "coverage": "unavailable",
+                        }
                     )
                     failures = storage.source_failed(company_id, run_id) if storage else 1
                     if failures >= 3:
                         await _try_send_notification(
                             notifier,
-                            render_failure_alert(company.name, failures, str(source_result.error)),
+                            render_failure_alert(company.name, failures, error_message),
                             report,
                             context=f"source failure alert for {company.slug}",
                         )
@@ -544,8 +724,18 @@ async def run_pipeline(
                 report.source_warnings.extend(source_result.warnings)
                 for warning in source_result.warnings:
                     diagnostics.observe_source_warning(warning)
+                if not inventory.complete:
+                    partial_inventory_fetched |= bool(raw_jobs)
+                if inventory.status is InventoryStatus.PARTIAL:
+                    report.errors.append(
+                        {
+                            "company": company.slug,
+                            "error": source_diagnostics["reason"],
+                            "coverage": "partial",
+                        }
+                    )
                 report.jobs_fetched += len(raw_jobs)
-                if company.source_verified and not raw_jobs:
+                if inventory.status is InventoryStatus.EMPTY:
                     report.zero_job_sources.append(company.name)
                 company_started = perf_counter()
                 use_batch = storage is not None and _supports_batch_persistence(storage)
@@ -553,7 +743,13 @@ async def run_pipeline(
                 # Only current official-source results can enter this migration.
                 age_claim = None
                 age_candidates = set()
-                if use_batch and company.source_verified and not baseline and notifier:
+                if (
+                    use_batch
+                    and company.source_verified
+                    and not baseline
+                    and inventory.complete
+                    and notifier
+                ):
                     age_claim = storage.claim_run(f"posting-age-v1-{company_id}")
                     if age_claim:
                         age_candidates = storage.age_suppressed_job_ids(
@@ -573,9 +769,58 @@ async def run_pipeline(
                     if use_batch
                     else None
                 )
+                staged_workday = (
+                    company.ats_type is AtsType.WORKDAY
+                    and source_result.inventory is not None
+                    and bool(company.ats_config.get("detail_api_base"))
+                )
+                prior_workday = (
+                    storage.current_job_payloads(company_id)
+                    if company.ats_type is AtsType.WORKDAY
+                    and source_result.inventory is not None
+                    and storage
+                    and raw_jobs
+                    else {}
+                )
+                initial_detail_budget = detail_budget = min(
+                    WORKDAY_DETAIL_BUDGET, scan_detail_budget
+                )
+                detail_before = (
+                    report.detail_requests_attempted,
+                    report.detail_requests_succeeded,
+                    report.detail_requests_failed,
+                    report.detail_requests_deferred,
+                )
+
+                def candidate_gate(listing: RawJob) -> bool:
+                    preliminary = _preliminary_discovery(
+                        listing, company, profiles, preferences, resume, settings, candidate
+                    )
+                    return _potential_city_of_hope_candidate(
+                        preliminary,
+                        raw=listing,
+                        profile=profiles.get("clinical-discovery")
+                        if "clinical-discovery" in company.profiles
+                        else None,
+                    )
 
                 for raw in raw_jobs:
                     diagnostics.observe_job(company.slug, raw.stable_external_id)
+                    hold_for_detail = False
+                    if staged_workday:
+                        raw, hold_for_detail, detail_budget = await _workday_listing_detail(
+                            runner,
+                            company,
+                            raw,
+                            prior_workday.get(raw.stable_external_id),
+                            detail_budget,
+                            report,
+                            candidate_gate,
+                        )
+                    elif not inventory.complete and (
+                        previous := prior_workday.get(raw.stable_external_id)
+                    ):
+                        raw = previous.model_copy(update={"fetched_at": raw.fetched_at})
                     parsed = parse_job(raw)
                     observed_at = datetime.now(UTC)
                     plan = (
@@ -601,7 +846,7 @@ async def run_pipeline(
                             first_seen_at=plan.first_seen_at,
                         )
                     age_backfill = plan.job_id in age_candidates
-                    if not plan.changed and not backfill and not age_backfill:
+                    if hold_for_detail or (not plan.changed and not backfill and not age_backfill):
                         if use_batch:
                             batch.add(raw, plan, [], [])
                             continue
@@ -613,6 +858,8 @@ async def run_pipeline(
                                 plan,
                                 [],
                             )
+                        elif hold_for_detail:
+                            report.jobs_new += int(plan.is_new)
                         continue
 
                     if (
@@ -622,28 +869,29 @@ async def run_pipeline(
                         or raw.metadata.get("jobadder_widget")
                         or raw.metadata.get("teamtailor")
                     ) and hasattr(runner, "hydrate_candidate"):
-                        preliminary = [
-                            match_job(
-                                parsed,
-                                profiles[profile_name],
-                                preferences,
-                                resume,
-                                visa_sponsorship_required=settings.visa_sponsorship_required,
-                                company_visa_support=company.visa_support,
-                                candidate=candidate,
-                                company_ndx_member=company.ndx_member,
-                            )
-                            for profile_name in _discovery_profiles(company, profiles)
-                        ]
-                        potential = _potential_city_of_hope_candidate(
-                            preliminary,
-                            raw=raw,
-                            profile=profiles.get("clinical-discovery")
-                            if "clinical-discovery" in company.profiles
-                            else None,
-                        )
-                        if potential:
-                            raw = await runner.hydrate_candidate(company, raw)
+                        if candidate_gate(raw):
+                            report.detail_requests_attempted += 1
+                            try:
+                                raw = await runner.hydrate_candidate(company, raw)
+                            except (SourceError, httpx.HTTPError, ValueError, TypeError) as exc:
+                                logger.warning(
+                                    "Candidate detail unavailable company=%s error_type=%s",
+                                    company.slug,
+                                    type(exc).__name__,
+                                )
+                            if raw.metadata.get("active_status") == "unknown" or not any(
+                                raw.metadata.get(key, {}).get("detail_checked")
+                                for key in (
+                                    "city_of_hope",
+                                    "charter_research",
+                                    "oracle",
+                                    "jobadder_widget",
+                                    "teamtailor",
+                                )
+                            ):
+                                report.detail_requests_failed += 1
+                            else:
+                                report.detail_requests_succeeded += 1
                             parsed = parse_job(raw)
                             # These sources hash listing fields for stable change detection;
                             # recompute the plan so the hydrated payload is still persisted.
@@ -718,9 +966,7 @@ async def run_pipeline(
                                 )
                             )
                             if should_notify:
-                                status = await verify_if_actionable(
-                                    should_notify, raw, client, active_status_cache
-                                )
+                                status = await verify_job_status(raw)
                                 if status is not None and notification_status_allows(status):
                                     notification_message = render_job_message(
                                         matched.company_name,
@@ -763,11 +1009,47 @@ async def run_pipeline(
                     report.matched_jobs.extend(eligible_matches)
                     if dry_run:
                         report.dry_run_matches.extend(eligible_matches)
+                for key, before in zip(
+                    ("attempted", "succeeded", "failed", "deferred"), detail_before, strict=True
+                ):
+                    source_diagnostics[f"detail_{key}"] = (
+                        getattr(report, f"detail_requests_{key}") - before
+                    )
+                if staged_workday:
+                    scan_detail_budget -= min(
+                        initial_detail_budget, source_diagnostics["detail_attempted"]
+                    )
                 if storage:
                     if use_batch:
                         batch.flush()
-                    report.jobs_closed += storage.mark_missing(company_id, run_id)
-                    storage.source_succeeded(company_id, run_id)
+                    comparable_scope = (
+                        inventory.scope
+                        and company.source_verified
+                        and not (
+                            company.ats_type is AtsType.WORKDAY
+                            and company.ats_config.get("validate_location_facets")
+                        )
+                    )
+                    if comparable_scope and (inventory.complete or count):
+                        report.inventory_scopes[company_id] = inventory.scope
+                    if inventory.complete and comparable_scope:
+                        report.jobs_closed += storage.mark_missing(
+                            company_id, run_id, scope=inventory.scope
+                        )
+                        source_diagnostics["closure"] = "permitted"
+                        source_diagnostics["closure_reason"] = (
+                            "previously observed in verified same scope only"
+                        )
+                    elif inventory.complete and not company.source_verified:
+                        source_diagnostics["closure_reason"] = "source configuration is unverified"
+                    elif inventory.complete and company.ats_config.get("validate_location_facets"):
+                        source_diagnostics["closure_reason"] = (
+                            "listing counts cannot verify the detail-dependent geographic scope"
+                        )
+                    if inventory.complete or (
+                        inventory.status is InventoryStatus.INDETERMINATE and raw_jobs
+                    ):
+                        storage.source_succeeded(company_id, run_id)
                     if age_claim:
                         storage.finish_run(age_claim.run_id, {}, [])
                     logger.info(
@@ -780,13 +1062,16 @@ async def run_pipeline(
                         batch.jobs_unchanged if batch else 0,
                         perf_counter() - company_started,
                     )
-                report.sources_succeeded += 1
+                report.sources_succeeded += int(
+                    inventory.complete or inventory.status is InventoryStatus.INDETERMINATE
+                )
 
+            verified_inventories = report.sources_complete + report.sources_verified_empty
             report.scan_outcome = (
                 "scan_completed"
                 if report.sources_attempted and report.sources_succeeded == report.sources_attempted
                 else "scan_partial"
-                if report.sources_succeeded
+                if report.sources_succeeded or partial_inventory_fetched
                 else "scan_failed"
             )
             if notifier and scheduled:
@@ -825,7 +1110,7 @@ async def run_pipeline(
                             )
                             continue
                     if raw is not None:
-                        status = await verify_if_actionable(True, raw, client, active_status_cache)
+                        status = await verify_job_status(raw)
                         if status is ActiveStatus.INACTIVE:
                             storage.suppress_notification_claim(
                                 run_id, item["id"], item["claim_token"]
@@ -866,7 +1151,8 @@ async def run_pipeline(
                         report.notifications += 1
                 report.notifications_pending = storage.pending_notification_count()
 
-            diagnostics_complete = report.sources_succeeded == report.sources_attempted
+            diagnostics_complete = verified_inventories == report.sources_attempted
+            report.workday_request_attempts = dict(workday.attempt_counts)
             report.diagnostics = diagnostics.snapshot(
                 run_id, report.stats(), complete=diagnostics_complete
             )
@@ -903,6 +1189,8 @@ async def run_pipeline(
         report.errors.append({"company": "pipeline", "error": _safe_error(exc, settings)})
         raise
     finally:
+        if workday is not None:
+            report.workday_request_attempts = dict(workday.attempt_counts)
         report.diagnostics = diagnostics.snapshot(
             run_id, report.stats(), complete=diagnostics_complete
         )

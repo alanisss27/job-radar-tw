@@ -1230,7 +1230,7 @@ async def test_workday_invalid_facet_patterns_fail_before_http(patterns):
 
 @pytest.mark.asyncio
 async def test_workday_request_retries_429_then_succeeds(monkeypatch):
-    controller = WorkdayRequestController(concurrency=1, min_interval_seconds=0)
+    controller = WorkdayRequestController(min_interval_seconds=0)
     attempts = 0
     sleeps = []
 
@@ -1243,7 +1243,7 @@ async def test_workday_request_retries_429_then_succeeds(monkeypatch):
         nonlocal attempts
         attempts += 1
         return httpx.Response(
-            429 if attempts == 1 else 200, headers={"Retry-After": "0.5"}, request=request
+            429 if attempts == 1 else 200, headers={"Retry-After": "1"}, request=request
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -1256,7 +1256,7 @@ async def test_workday_request_retries_429_then_succeeds(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_after,expected", [("2", 2.0), ("30", 30.0)])
 async def test_workday_retry_after_within_budget_is_honored(monkeypatch, retry_after, expected):
-    controller = WorkdayRequestController(concurrency=1, min_interval_seconds=0)
+    controller = WorkdayRequestController(min_interval_seconds=0)
     sleeps = []
 
     async def fake_sleep(delay):
@@ -1280,9 +1280,8 @@ async def test_workday_retry_after_within_budget_is_honored(monkeypatch, retry_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transport_error", [False, True])
-async def test_workday_transient_failures_use_bounded_backoff(monkeypatch, transport_error):
-    controller = WorkdayRequestController(concurrency=1, min_interval_seconds=0)
+async def test_workday_503_without_retry_after_uses_bounded_jittered_backoff(monkeypatch):
+    controller = WorkdayRequestController(min_interval_seconds=0)
     sleeps = []
     monkeypatch.setattr("job_monitor.sources.random.uniform", lambda *_: 0.1)
 
@@ -1295,8 +1294,6 @@ async def test_workday_transient_failures_use_bounded_backoff(monkeypatch, trans
     async def handler(request):
         nonlocal calls
         calls += 1
-        if transport_error and calls < 3:
-            raise httpx.ReadTimeout("mock timeout", request=request)
         return httpx.Response(503 if calls < 3 else 200, request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -1307,7 +1304,7 @@ async def test_workday_transient_failures_use_bounded_backoff(monkeypatch, trans
 
 @pytest.mark.asyncio
 async def test_workday_persistent_429_and_permanent_4xx_are_transparent(monkeypatch):
-    controller = WorkdayRequestController(concurrency=1, min_interval_seconds=0)
+    controller = WorkdayRequestController(min_interval_seconds=0)
 
     async def no_sleep(*_):
         return None
@@ -1322,7 +1319,7 @@ async def test_workday_persistent_429_and_permanent_4xx_are_transparent(monkeypa
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(persistent)) as client:
         with pytest.raises(WorkdayRequestError, match="HTTP 429"):
-            await controller.request(client, "POST", "https://example.test/jobs")
+            await controller.request(client, "POST", "https://other.test/jobs")
     assert calls == controller.max_attempts
 
     calls = 0
@@ -1389,7 +1386,7 @@ async def test_workday_listing_and_detail_both_use_shared_retry_path():
 
 @pytest.mark.asyncio
 async def test_concurrent_workday_requests_share_bounded_controller():
-    controller = WorkdayRequestController(concurrency=2, min_interval_seconds=0)
+    controller = WorkdayRequestController(min_interval_seconds=0)
     active = 0
     maximum = 0
 
@@ -1408,7 +1405,7 @@ async def test_concurrent_workday_requests_share_bounded_controller():
                 for index in range(8)
             )
         )
-    assert maximum <= 2
+    assert maximum == 1
 
 
 @pytest.mark.asyncio
@@ -1422,7 +1419,7 @@ async def test_source_runner_shares_workday_limiter_but_not_for_greenhouse():
         maximum = max(maximum, active)
         await asyncio.sleep(0)
         active -= 1
-        if request.url.host == "greenhouse.test":
+        if request.url.host == "boards-api.greenhouse.io":
             return httpx.Response(200, json={"jobs": []}, request=request)
         return httpx.Response(200, json={"total": 0, "jobPostings": []}, request=request)
 

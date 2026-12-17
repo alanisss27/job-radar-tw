@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     schedule_grace_hours: int = Field(default=4, ge=1, le=24)
     request_timeout_seconds: float = 20
     max_concurrency: int = 5
+    workday_min_interval_seconds: float = Field(default=1.0, ge=1.0, le=60.0)
+    workday_cooldown_seconds: float = Field(default=3600.0, ge=60.0, le=86400.0)
+    workday_breaker_threshold: int = Field(default=3, ge=1)
 
     @field_validator("resume_path", mode="before")
     @classmethod

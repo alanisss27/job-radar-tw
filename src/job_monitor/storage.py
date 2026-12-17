@@ -36,6 +36,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .models import CompanyConfig, MatchResult, RawJob
 
@@ -74,6 +76,13 @@ source_runs = Table(
     Column("stats", JSON, nullable=False, default=dict),
     Column("errors", JSON, nullable=False, default=list),
     UniqueConstraint("run_key", name="uq_source_runs_run_key"),
+)
+
+workday_host_cooldowns = Table(
+    "workday_host_cooldowns",
+    metadata,
+    Column("host", String(253), primary_key=True),
+    Column("cooldown_until_epoch", Float, nullable=False),
 )
 
 jobs = Table(
@@ -548,7 +557,7 @@ class Storage:
             "success"
             if not errors
             else "partial"
-            if stats.get("sources_succeeded", 0)
+            if stats.get("sources_succeeded", 0) or stats.get("scan_outcome") == "scan_partial"
             else "failed"
         )
         with self.engine.begin() as conn:
@@ -1398,18 +1407,44 @@ class Storage:
             persisted.first_seen_at,
         )
 
-    def mark_missing(self, company_id: str, run_id: str) -> int:
+    def current_job_payloads(self, company_id: str) -> dict[str, RawJob]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(jobs.c.external_job_id, job_versions.c.payload)
+                .join(
+                    job_versions,
+                    and_(
+                        job_versions.c.job_id == jobs.c.id,
+                        job_versions.c.content_hash == jobs.c.content_hash,
+                    ),
+                )
+                .where(jobs.c.company_id == company_id)
+            )
+            return {external_id: RawJob.model_validate(payload) for external_id, payload in rows}
+
+    def mark_missing(self, company_id: str, run_id: str, *, scope: str | None = None) -> int:
         with self.engine.begin() as conn:
             self._assert_active_run(conn, run_id)
-            candidates = conn.execute(
-                select(jobs.c.id, jobs.c.missing_count)
-                .where(
-                    jobs.c.company_id == company_id,
-                    jobs.c.status == "active",
-                    jobs.c.last_seen_run_id != run_id,
+            statement = select(jobs.c.id, jobs.c.missing_count).where(
+                jobs.c.company_id == company_id,
+                jobs.c.status == "active",
+                jobs.c.last_seen_run_id != run_id,
+            )
+            if scope is not None:
+                prior_run = source_runs.alias("prior_inventory_run")
+                current_start = (
+                    select(source_runs.c.started_at)
+                    .where(source_runs.c.id == run_id)
+                    .scalar_subquery()
                 )
-                .with_for_update()
-            ).all()
+                statement = statement.join(
+                    prior_run, prior_run.c.id == jobs.c.last_seen_run_id
+                ).where(
+                    prior_run.c.finished_at.is_not(None),
+                    prior_run.c.started_at < current_start,
+                    prior_run.c.stats["inventory_scopes"][company_id].as_string() == scope,
+                )
+            candidates = conn.execute(statement.with_for_update(of=jobs)).all()
             closed = 0
             closed_job_ids: list[str] = []
             for job_id, count in candidates:
@@ -1925,6 +1960,32 @@ class Storage:
                     consecutive_failures=0,
                     last_success_at=datetime.now(UTC),
                     baseline_completed=True,
+                )
+            )
+
+    def workday_cooldown_until(self, host: str) -> float:
+        with self.engine.connect() as conn:
+            until = conn.scalar(
+                select(workday_host_cooldowns.c.cooldown_until_epoch).where(
+                    workday_host_cooldowns.c.host == host
+                )
+            )
+        return float(until) if until is not None else 0.0
+
+    def extend_workday_cooldown(self, host: str, until: float) -> None:
+        insert_cooldown = (
+            sqlite_insert if self.engine.dialect.name == "sqlite" else postgresql_insert
+        )
+        statement = insert_cooldown(workday_host_cooldowns).values(
+            host=host, cooldown_until_epoch=until
+        )
+        with self.engine.begin() as conn:
+            conn.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[workday_host_cooldowns.c.host],
+                    set_={"cooldown_until_epoch": statement.excluded.cooldown_until_epoch},
+                    where=workday_host_cooldowns.c.cooldown_until_epoch
+                    < statement.excluded.cooldown_until_epoch,
                 )
             )
 

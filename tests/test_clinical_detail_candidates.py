@@ -19,7 +19,7 @@ from job_monitor.config import (
 from job_monitor.discovery import contextual_title_candidates
 from job_monitor.matching import match_job, parse_job
 from job_monitor.models import RawJob
-from job_monitor.sources import SourceRunner
+from job_monitor.sources import InventoryStatus, SourceInventory, SourceRunner
 from job_monitor.storage import Storage
 
 PROFILES = load_profiles(Path("config/profiles.yml"))
@@ -190,10 +190,13 @@ async def test_p1_real_adapter_detail_budget_and_unchanged_inventory_skip(
         return original_client(*args, transport=httpx.MockTransport(handle), **kwargs)
 
     class Runner(SourceRunner):
-        async def fetch_with_warnings(self, company):
+        async def fetch_inventory(self, company):
             # Inventory never invokes hydrate; normal adapter inventory contracts
             # are additionally exercised by their existing pagination suites.
-            return [p.model_copy(deep=True) for p in [posting, *noise]], []
+            return SourceInventory(
+                [p.model_copy(deep=True) for p in [posting, *noise]],
+                status=InventoryStatus.INDETERMINATE,
+            )
 
     monkeypatch.setattr(pipeline.httpx, "AsyncClient", client)
     monkeypatch.setattr(pipeline, "SourceRunner", Runner)

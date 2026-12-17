@@ -259,15 +259,17 @@ async def test_delivery_failure_does_not_relabel_completed_scan(offline_pipeline
 @pytest.mark.asyncio
 async def test_processing_crash_preserves_partial_outcome(offline_pipeline, monkeypatch):
     state = offline_pipeline
-    original = state.db.source_succeeded
+    original = state.db.assert_active_run
+    assertions = 0
 
-    def crash_on_beta(company_id, run_id):
-        if len(state.calls) == 2 and state.events.count("persisted") == 1:
+    def crash_before_second_source(run_id):
+        nonlocal assertions
+        assertions += 1
+        if assertions == 2:
             raise RuntimeError("synthetic processing crash")
-        state.events.append("persisted")
-        return original(company_id, run_id)
+        return original(run_id)
 
-    monkeypatch.setattr(state.db, "source_succeeded", crash_on_beta)
+    monkeypatch.setattr(state.db, "assert_active_run", crash_before_second_source)
     report = pipeline.RunReport(run_key="daily-2026-10-21")
     with pytest.raises(RuntimeError, match="synthetic processing crash"):
         await pipeline.run_pipeline(

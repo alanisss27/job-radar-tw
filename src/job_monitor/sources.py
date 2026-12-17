@@ -10,20 +10,26 @@ import random
 import re
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from pydantic import ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from .models import AtsType, CompanyConfig, RawJob
 from .eligibility import credential_clauses
 from .active_status import ActiveStatus, page_status
+
+if TYPE_CHECKING:
+    from .storage import Storage
 
 logger = logging.getLogger(__name__)
 
@@ -164,15 +170,57 @@ class SourceError(RuntimeError):
     pass
 
 
+class InventoryStatus(StrEnum):
+    COMPLETE = "complete"
+    EMPTY = "verified_empty"
+    PARTIAL = "partial"
+    INDETERMINATE = "indeterminate"
+    FAILED = "failed"
+
+
+@dataclass
+class SourceInventory:
+    jobs: list[RawJob]
+    status: InventoryStatus = InventoryStatus.INDETERMINATE
+    reason: str = "adapter has no verified completeness contract"
+    scope: str | None = None
+    warnings: list[dict[str, str]] = field(default_factory=list)
+    error: Exception | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.status in {InventoryStatus.COMPLETE, InventoryStatus.EMPTY}
+
+    def verify(self, scope: str | None, reason: str) -> None:
+        if scope is None:
+            raise SourceError("Cannot verify inventory without a comparable scope")
+        self.status = InventoryStatus.COMPLETE if self.jobs else InventoryStatus.EMPTY
+        self.scope = scope
+        self.reason = reason
+
+    def interrupt(self, error: Exception) -> None:
+        self.error = error
+        self.status = InventoryStatus.PARTIAL if self.jobs else InventoryStatus.FAILED
+        self.reason = str(error)[:400]
+
+
+def _inventory_scope(company: CompanyConfig, scope: Any) -> str:
+    basis = json.dumps([str(company.ats_type), scope], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(basis.encode()).hexdigest()
+
+
 class WorkdayRequestError(SourceError):
-    """A bounded Workday request retry budget was exhausted."""
+    """A Workday request stopped or exhausted its bounded retry budget."""
 
     def __init__(self, method: str, url: str, status_code: int | None, reason: str | None = None):
         self.method = method
         self.url = url
         self.status_code = status_code
-        detail = f"HTTP {status_code}" if status_code is not None else (reason or "transport error")
-        super().__init__(f"Workday {method} {url} failed after retries with {detail}")
+        parts = urlsplit(url)
+        safe_url = urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
+        detail = f"HTTP {status_code}" if status_code is not None else "transport error"
+        description = f"{detail} ({reason})" if reason else detail
+        super().__init__(f"Workday {method} {safe_url} failed with {description}")
 
 
 class WorkdayRetryAfterBudgetError(WorkdayRequestError):
@@ -187,20 +235,72 @@ class WorkdayLocationValidationError(SourceError):
     """A single Workday detail lacked validated scope evidence."""
 
 
+class WorkdayChallengeError(WorkdayRequestError):
+    """A response explicitly identifies itself as a Cloudflare challenge."""
+
+
+class WorkdayDeferredError(SourceError):
+    """Workday was skipped because a cooldown or the scan circuit breaker is active."""
+
+
 class WorkdayRequestController:
-    """Small shared limiter/retry policy for concurrent Workday tenants."""
+    """Share request spacing, cooldowns and a scan-local breaker across tenants."""
 
     transient_statuses = frozenset({429, 500, 502, 503, 504})
     max_attempts = 3
     max_retry_after_seconds = 30.0
+    max_scan_retry_after_seconds = 60.0
     base_backoff_seconds = 0.5
     max_backoff_seconds = 8.0
 
-    def __init__(self, concurrency: int = 2, min_interval_seconds: float = 0.15):
-        self.semaphore = asyncio.Semaphore(concurrency)
-        self.pacing_lock = asyncio.Lock()
+    def __init__(
+        self,
+        min_interval_seconds: float = 1.0,
+        *,
+        cooldown_seconds: float = 3600.0,
+        breaker_threshold: int = 3,
+        storage: Storage | None = None,
+        concurrency: int | None = None,
+    ):
+        self.request_lock = asyncio.Lock()
         self.min_interval_seconds = min_interval_seconds
         self.next_request_at = 0.0
+        self.cooldown_seconds = cooldown_seconds
+        self.breaker_threshold = breaker_threshold
+        self.scan_retry_after_remaining = self.max_scan_retry_after_seconds
+        self.storage = storage
+        self.concurrency = concurrency or 1
+        self.cooldowns: dict[str, float] = {}
+        self.rate_limited_hosts: set[str] = set()
+        self.unclassified_429_hosts: set[str] = set()
+        self.attempt_counts: Counter[str] = Counter()
+
+    def check_available(self, url: str, *, own_retry_until: float = 0.0) -> None:
+        host = httpx.URL(url).host
+        for label, hosts in (
+            ("rate-limit", self.rate_limited_hosts),
+            ("unclassified", self.unclassified_429_hosts),
+        ):
+            if len(hosts) >= self.breaker_threshold:
+                raise WorkdayDeferredError(
+                    f"Workday deferred for {host}: circuit open after "
+                    f"{len(hosts)} distinct hosts returned terminal {label} HTTP 429"
+                )
+        until = self.cooldowns.get(host, 0.0)
+        if self.storage is not None:
+            until = max(until, self.storage.workday_cooldown_until(host))
+        remaining = until - max(time.time(), own_retry_until)
+        if remaining > 0:
+            raise WorkdayDeferredError(
+                f"Workday deferred for {host}: host cooldown active for {remaining:.0f}s"
+            )
+
+    def _cool_down(self, host: str, delay: float) -> float:
+        until = time.time() + delay
+        self.cooldowns[host] = max(until, self.cooldowns.get(host, 0.0))
+        if self.storage is not None:
+            self.storage.extend_workday_cooldown(host, until)
+        return until
 
     @classmethod
     def _retry_after(cls, response: httpx.Response) -> float | None:
@@ -209,12 +309,14 @@ class WorkdayRequestController:
             return None
         try:
             seconds = float(value)
-            return max(0.0, seconds) if math.isfinite(seconds) else None
+            return seconds if math.isfinite(seconds) and seconds >= 0 else None
         except ValueError:
             try:
                 target = email.utils.parsedate_to_datetime(value)
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=UTC)
                 delay = target.timestamp() - time.time()
-                return max(0.0, delay)
+                return max(0.0, delay) if math.isfinite(delay) else None
             except (TypeError, ValueError, OverflowError):
                 return None
 
@@ -223,40 +325,128 @@ class WorkdayRequestController:
         base = min(cls.max_backoff_seconds, cls.base_backoff_seconds * (2**attempt))
         return min(cls.max_backoff_seconds, base + random.uniform(0.0, 0.25))
 
-    async def _pace(self) -> None:
-        async with self.pacing_lock:
-            now = time.monotonic()
-            delay = max(0.0, self.next_request_at - now)
-            self.next_request_at = max(now, self.next_request_at) + self.min_interval_seconds
-        if delay:
-            await asyncio.sleep(delay)
+    async def request(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        raise_for_status: bool = True,
+        phase: str = "status",
+        offset: int | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        async with self.request_lock:
+            return await self._request(
+                client, method, url, raise_for_status, phase, offset, **kwargs
+            )
 
-    async def request(self, client: httpx.AsyncClient, method: str, url: str, **kwargs: Any):
+    async def _request(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        raise_for_status: bool,
+        phase: str,
+        offset: int | None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        host = httpx.URL(url).host
+        wait_budget = self.max_retry_after_seconds
+        own_retry_until = 0.0
         for attempt in range(self.max_attempts):
-            await self._pace()
+            spacing = self.next_request_at - time.monotonic()
+            if spacing > 0:
+                await asyncio.sleep(spacing)
+            self.check_available(url, own_retry_until=own_retry_until)
+            self.next_request_at = time.monotonic() + self.min_interval_seconds
+            self.attempt_counts[f"{phase}:attempted"] += 1
+            if attempt:
+                self.attempt_counts[f"{phase}:retried"] += 1
             try:
-                # Hold the Workday permit only while the HTTP request is in flight.
-                async with self.semaphore:
-                    response = await client.request(method, url, **kwargs)
+                response = await client.request(method, url, **kwargs)
             except httpx.TransportError as exc:
-                if attempt + 1 >= self.max_attempts:
-                    raise WorkdayRequestError(
-                        method, url, None, f"{type(exc).__name__}: {exc}"
-                    ) from exc
-                await asyncio.sleep(self._backoff(attempt))
+                self.attempt_counts[f"{phase}:transport_error"] += 1
+                logger.warning(
+                    "Workday transport phase=%s host=%s offset=%s attempt=%d error=%s",
+                    phase,
+                    host,
+                    offset,
+                    attempt + 1,
+                    type(exc).__name__,
+                )
+                wait = self._backoff(attempt)
+                if attempt + 1 >= self.max_attempts or wait > wait_budget:
+                    raise WorkdayRequestError(method, url, None, type(exc).__name__) from exc
+                wait_budget -= wait
+                await asyncio.sleep(wait)
                 continue
-            if response.status_code not in self.transient_statuses:
-                response.raise_for_status()
+            status = response.status_code
+            self.attempt_counts[f"{phase}:http_{status}"] += 1
+            challenged = response.headers.get("cf-mitigated", "").strip().lower() == "challenge"
+            media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if not re.fullmatch(r"[a-z0-9.+-]{1,64}/[a-z0-9.+-]{1,64}", media_type):
+                media_type = "unavailable"
+            if not challenged and status not in self.transient_statuses:
+                logger.debug(
+                    "Workday response phase=%s host=%s status=%d offset=%s attempt=%d",
+                    phase,
+                    host,
+                    status,
+                    offset,
+                    attempt + 1,
+                )
+                if status >= 400:
+                    logger.warning(
+                        "Workday request status=%d host=%s method=%s content_type=%s "
+                        "cf_mitigated=%s retry_after_seconds=%s action=stop_http_error "
+                        "phase=%s offset=%s",
+                        status,
+                        host,
+                        method,
+                        media_type,
+                        "unrecognized" if "cf-mitigated" in response.headers else "absent",
+                        self._retry_after(response),
+                        phase,
+                        offset,
+                    )
+                if raise_for_status:
+                    response.raise_for_status()
                 return response
             delay = self._retry_after(response)
-            stop_without_retry_after = response.status_code == 429 and delay is None
-            over_budget = delay is not None and delay > self.max_retry_after_seconds
-            exhausted = attempt + 1 >= self.max_attempts
-            wait = (
-                0.0
-                if stop_without_retry_after or over_budget or exhausted
-                else (delay if delay is not None else self._backoff(attempt))
+            rate_limited = status == 429 and delay is not None and not challenged
+            classification = (
+                "cloudflare_challenge"
+                if challenged
+                else "rate_limit"
+                if rate_limited
+                else "unclassified_429"
+                if status == 429
+                else "transient_service_error"
             )
+            self.attempt_counts[f"{phase}:{classification}"] += 1
+            action = "retry"
+            if challenged:
+                action = "stop_cloudflare_challenge"
+                error = WorkdayChallengeError(method, url, status, "Cloudflare challenge")
+            elif status == 429 and delay is None:
+                action = "stop_429_without_retry_after"
+                error = WorkdayRequestError(
+                    method, url, status, "unclassified 429; Retry-After missing or invalid"
+                )
+            elif delay is not None and delay > min(wait_budget, self.scan_retry_after_remaining):
+                action = "stop_retry_after_budget"
+                error = WorkdayRetryAfterBudgetError(method, url, status, delay)
+            elif attempt + 1 >= self.max_attempts:
+                action = "stop_attempts"
+                error = WorkdayRequestError(method, url, status)
+            else:
+                error = None
+            wait = 0.0 if error else max(delay or 0.0, self._backoff(attempt))
+            if wait > wait_budget or (delay is not None and wait > self.scan_retry_after_remaining):
+                action = "stop_wait_budget"
+                error = WorkdayRequestError(method, url, status, "retry wait budget exhausted")
+                wait = 0.0
             # Only allow bounded opaque identifiers, never arbitrary headers or bodies.
             request_id = "unavailable"
             for header in ("x-request-id", "x-workday-request-id", "x-correlation-id", "cf-ray"):
@@ -265,15 +455,27 @@ class WorkdayRequestController:
                     request_id = f"{header}:{value}"
                     break
             await response.aclose()
+            if error is not None and not challenged and status == 429:
+                hosts = self.rate_limited_hosts if rate_limited else self.unclassified_429_hosts
+                hosts.add(host)
+            if error is not None and (challenged or status == 429):
+                self._cool_down(host, max(self.cooldown_seconds, delay or 0.0))
+            elif delay:
+                # Preserve the server's deadline even if this run is interrupted during the wait.
+                own_retry_until = self._cool_down(host, delay)
             started = time.monotonic()
             if wait:
+                if delay is not None:
+                    self.scan_retry_after_remaining -= wait
                 await asyncio.sleep(wait)
+                wait_budget -= wait
             logger.warning(
                 "Workday request status=%d host=%s method=%s attempt=%d/%d "
                 "retry_after_seconds=%s requested_wait_seconds=%.3f waited_seconds=%.3f "
-                "request_id=%s action=%s",
-                response.status_code,
-                httpx.URL(url).host,
+                "request_id=%s classification=%s content_type=%s cf_mitigated=%s action=%s "
+                "phase=%s offset=%s",
+                status,
+                host,
                 method,
                 attempt + 1,
                 self.max_attempts,
@@ -281,18 +483,17 @@ class WorkdayRequestController:
                 wait,
                 time.monotonic() - started if wait else 0.0,
                 request_id,
-                "stop_429_without_retry_after"
-                if stop_without_retry_after
-                else "stop_retry_after_budget"
-                if over_budget
-                else "stop_attempts"
-                if exhausted
-                else "retry",
+                classification,
+                media_type,
+                "challenge"
+                if challenged
+                else ("unrecognized" if "cf-mitigated" in response.headers else "absent"),
+                action,
+                phase,
+                offset,
             )
-            if over_budget:
-                raise WorkdayRetryAfterBudgetError(method, url, response.status_code, delay)
-            if stop_without_retry_after or exhausted:
-                raise WorkdayRequestError(method, url, response.status_code)
+            if error is not None:
+                raise error
         raise AssertionError("unreachable")
 
 
@@ -317,12 +518,27 @@ class JobSource(ABC):
 
 
 class GreenhouseSource(JobSource):
-    async def fetch(self) -> list[RawJob]:
+    async def fetch_inventory(self) -> SourceInventory:
+        inventory = SourceInventory([])
+        try:
+            await self.fetch(inventory=inventory)
+        except (SourceError, httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            inventory.interrupt(exc)
+        return inventory
+
+    async def fetch(self, *, inventory: SourceInventory | None = None) -> list[RawJob]:
         token = self.company.ats_config["board_token"]
         url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
-        payload = await self.get_json(url)
-        jobs: list[RawJob] = []
-        for item in payload.get("jobs", []):
+        try:
+            payload = await self.get_json(url)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise SourceError(f"Greenhouse board unavailable (HTTP 404): {token}") from exc
+            raise
+        if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+            raise SourceError("Greenhouse response has no valid jobs array")
+        jobs: list[RawJob] = inventory.jobs if inventory is not None else []
+        for item in payload["jobs"]:
             if not isinstance(item, dict):
                 _warn_skipped_item("Greenhouse", self.company.slug, "not an object", item)
                 continue
@@ -354,6 +570,20 @@ class GreenhouseSource(JobSource):
                     **_eligibility_metadata(item),
                 },
             )
+        if inventory is not None:
+            meta = payload.get("meta")
+            total = meta.get("total") if isinstance(meta, dict) else None
+            ids = {job.external_job_id for job in jobs}
+            if len(ids) != len(payload["jobs"]) or not all(ids):
+                unique = {}
+                for job in jobs:
+                    unique.setdefault(job.stable_external_id, job)
+                jobs[:] = unique.values()
+                raise SourceError("Greenhouse returned malformed or duplicate posting IDs")
+            if total is not None:
+                if type(total) is not int or total != len(ids):
+                    raise SourceError("Greenhouse posting IDs do not reconcile to reported total")
+                inventory.verify(_inventory_scope(self.company, url), "board total reconciled")
         return jobs
 
 
@@ -361,6 +591,8 @@ class LeverSource(JobSource):
     async def fetch(self) -> list[RawJob]:
         site = self.company.ats_config["site"]
         payload = await self.get_json(f"https://api.lever.co/v0/postings/{site}?mode=json")
+        if not isinstance(payload, list):
+            raise SourceError("Lever response is not a postings array")
         jobs: list[RawJob] = []
         for item in payload:
             if not isinstance(item, dict):
@@ -499,6 +731,8 @@ class SmartRecruitersSource(JobSource):
 
 
 class WorkdaySource(JobSource):
+    max_pages_per_query = 500
+
     def __init__(
         self,
         company: CompanyConfig,
@@ -523,9 +757,42 @@ class WorkdaySource(JobSource):
         )
 
     async def _request(self, method: str, url: str, **kwargs: Any):
-        return await self.request_controller.request(self.client, method, url, **kwargs)
+        return await self.request_controller.request(
+            self.client,
+            method,
+            url,
+            phase="listing" if method == "POST" else "detail",
+            offset=(kwargs.get("json") or {}).get("offset"),
+            **kwargs,
+        )
 
-    async def fetch(self) -> list[RawJob]:
+    async def fetch_inventory(self) -> SourceInventory:
+        inventory = SourceInventory([], warnings=self.warnings)
+        try:
+            await self.fetch(inventory=inventory)
+        except (
+            SourceError,
+            httpx.HTTPError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ) as exc:
+            inventory.interrupt(exc)
+        return inventory
+
+    async def hydrate(self, raw: RawJob) -> RawJob:
+        try:
+            jobs = await self.fetch(selected=raw)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise SourceError("Workday detail returned malformed posting evidence") from exc
+        if not jobs or not jobs[0].metadata.get("workday_detail_usable"):
+            raise SourceError("Workday detail did not provide usable posting evidence")
+        return jobs[0]
+
+    async def fetch(
+        self, *, inventory: SourceInventory | None = None, selected: RawJob | None = None
+    ) -> list[RawJob]:
         cfg = self.company.ats_config
         endpoint = cfg["endpoint"]
         site = cfg["site"]
@@ -573,7 +840,7 @@ class WorkdaySource(JobSource):
             not validate_locations or not _usable_text(facet_country)
         ):
             raise SourceError("Workday location_facet_country requires validated location facets")
-        if patterns:
+        if patterns and selected is None:
             response = await self._request(
                 "POST",
                 endpoint,
@@ -623,7 +890,7 @@ class WorkdaySource(JobSource):
             raise SourceError("Workday strict pagination requires a limit between 1 and 20")
         facet_queries = [applied_facets]
         batch_size = cfg.get("location_facet_batch_size")
-        if batch_size is not None:
+        if batch_size is not None and selected is None:
             if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
                 raise SourceError("Workday location_facet_batch_size must be a positive integer")
             location_key = (
@@ -636,320 +903,413 @@ class WorkdaySource(JobSource):
                 {**applied_facets, location_key: location_ids[start : start + batch_size]}
                 for start in range(0, len(location_ids), batch_size)
             ]
-        jobs: list[RawJob] = []
+        jobs: list[RawJob] = inventory.jobs if inventory is not None else []
         seen: set[str] = set()
-        search_texts = cfg.get("search_texts") or [""]
-        for search_text, query_facets in (
-            (text, facets) for text in search_texts for facets in facet_queries
-        ):
-            offset = 0
-            reported_total: int | None = None
-            query_seen: set[str] = set()
+        search_texts = dict.fromkeys(cfg.get("search_texts") or [""])
+        scope = (
+            _inventory_scope(
+                self.company,
+                {
+                    "configuration": cfg,
+                    "resolved_facets": {
+                        key: sorted(set(ids)) for key, ids in applied_facets.items()
+                    },
+                },
+            )
+            if inventory is not None
+            else None
+        )
+        if inventory is not None:
+            inventory.scope = scope
 
-            def incomplete(reason: str) -> None:
-                raise SourceError(
-                    f"Workday incomplete coverage for {self.company.slug}: {reason}; "
-                    f"search={search_text!r}, query={facet_queries.index(query_facets) + 1}/"
-                    f"{len(facet_queries)}, offset={offset}, unique={len(query_seen)}, "
-                    f"reported_total={reported_total}. No full coverage claimed; "
-                    "possible result window, board changes, or invalid pagination."
-                )
+        async def listing_pages():
+            if selected is not None:
+                yield [selected.metadata["workday"]]
+                return
+            # Thermo's board can change during hundreds of detail requests. Validate
+            # every query first; failures discard the buffered inventory entirely.
+            pending = []
+            for search_text, query_facets in (
+                (text, facets) for text in search_texts for facets in facet_queries
+            ):
+                offset = 0
+                reported_total: int | None = None
+                query_seen: set[str] = set()
 
-            while True:
-                try:
-                    response = await self._request(
-                        "POST",
-                        endpoint,
-                        json={
-                            "appliedFacets": query_facets,
-                            "limit": limit,
-                            "offset": offset,
-                            "searchText": search_text,
-                        },
-                    )
-                except (WorkdayRequestError, httpx.HTTPError) as exc:
-                    if strict:
-                        incomplete(f"listing request failed: {exc}")
-                    raise
-                try:
-                    payload = response.json()
-                except ValueError:
-                    if strict:
-                        incomplete("listing response is not JSON")
-                    raise
-                if not isinstance(payload, dict) or not isinstance(
-                    payload.get("jobPostings"), list
-                ):
-                    if strict:
-                        incomplete("response has no valid jobPostings list")
+                def incomplete(reason: str) -> None:
                     raise SourceError(
-                        f"Workday response for {self.company.slug} has no valid jobPostings list"
+                        f"Workday incomplete coverage for {self.company.slug}: {reason}; "
+                        f"facet_batch={facet_queries.index(query_facets) + 1}/"
+                        f"{len(facet_queries)}, offset={offset}, unique={len(query_seen)}, "
+                        f"reported_total={reported_total}. No full coverage claimed; "
+                        "possible result window, board changes, or invalid pagination."
                     )
-                page_total = payload.get("total")
-                if strict:
-                    if offset == 0 and (type(page_total) is not int or page_total < 0):
-                        incomplete("missing or invalid initial total")
-                    if (
-                        reported_total is not None
-                        and type(page_total) is int
-                        and page_total > 0
-                        and page_total != reported_total
+
+                for _ in range(self.max_pages_per_query):
+                    try:
+                        response = await self._request(
+                            "POST",
+                            endpoint,
+                            json={
+                                "appliedFacets": query_facets,
+                                "limit": limit,
+                                "offset": offset,
+                                "searchText": search_text,
+                            },
+                        )
+                    except (WorkdayRequestError, httpx.HTTPError) as exc:
+                        if strict:
+                            incomplete(f"listing request failed: {exc}")
+                        raise
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        if strict:
+                            incomplete("listing response is not JSON")
+                        raise
+                    if not isinstance(payload, dict) or not isinstance(
+                        payload.get("jobPostings"), list
                     ):
-                        incomplete(f"total changed to {page_total}")
-                if isinstance(page_total, int) and page_total > 0:
-                    reported_total = page_total
-                elif strict and offset == 0:
-                    reported_total = page_total
-                postings = payload["jobPostings"]
-                if strict:
-                    paths = [
-                        item.get("externalPath") if isinstance(item, dict) else None
-                        for item in postings
-                    ]
-                    if any(not _usable_text(path) for path in paths):
-                        incomplete("posting has no usable identity")
-                    if len(set(paths)) != len(paths) or query_seen.intersection(paths):
-                        incomplete("duplicate or stalled page")
-                    query_seen.update(paths)
-                    if len(postings) > limit or len(query_seen) > reported_total:
-                        incomplete("page exceeds requested limit or reported total")
-                    if len(postings) < limit and len(query_seen) != reported_total:
-                        incomplete("short or empty page before reported total")
-                for item in postings:
-                    if not isinstance(item, dict):
-                        _warn_skipped_item("Workday", self.company.slug, "not an object", item)
+                        if strict:
+                            incomplete("response has no valid jobPostings list")
+                        raise SourceError(
+                            f"Workday response for {self.company.slug} has no valid jobPostings list"
+                        )
+                    page_total = payload.get("total")
+                    if inventory is not None:
+                        postings = payload["jobPostings"]
+                        yield postings
+                        # Vertex and the existing strict Thermo contract use zero
+                        # as a continuation sentinel. Only an exact unique-ID count
+                        # against the initial total can complete those queries.
+                        continuation_zero = (
+                            (strict or self.company.slug == "vertex-pharmaceuticals")
+                            and type(page_total) is int
+                            and page_total == 0
+                            and bool(postings)
+                        )
+                        if offset == 0:
+                            if type(page_total) is not int or page_total < 0:
+                                incomplete("missing or invalid initial total")
+                            reported_total = page_total
+                        elif (
+                            page_total is not None
+                            and not continuation_zero
+                            and (type(page_total) is not int or page_total != reported_total)
+                        ):
+                            incomplete("reported total changed")
+                        paths = [
+                            item.get("externalPath") if isinstance(item, dict) else None
+                            for item in postings
+                        ]
+                        if any(
+                            not _usable_text(path)
+                            or not path.startswith("/job/")
+                            or not _usable_text(item.get("title"))
+                            for path, item in zip(paths, postings, strict=True)
+                        ):
+                            incomplete("posting has no usable identity or title")
+                        if len(set(paths)) != len(paths) or query_seen.intersection(paths):
+                            incomplete("duplicate or stalled page")
+                        query_seen.update(paths)
+                        if len(postings) > limit or len(query_seen) > reported_total:
+                            incomplete("page exceeds requested limit or reported total")
+                        if len(query_seen) == reported_total:
+                            break
+                        if len(postings) < limit:
+                            incomplete("short or empty page before reported total")
+                        offset += len(postings)
                         continue
-                    external_path = item.get("externalPath", "")
-                    title = item.get("title")
-                    if not _usable_text(title):
-                        _warn_skipped_item("Workday", self.company.slug, "missing title", item)
-                        continue
-                    if not _usable_text(external_path):
-                        _warn_skipped_item("Workday", self.company.slug, "missing URL", item)
-                        continue
-                    if external_path in seen:
-                        continue
-                    seen.add(external_path)
-                    detail_url = cfg.get("detail_base_url", "").rstrip("/") + external_path
-                    location_parts = [item.get("locationsText", "")]
-                    bullet_fields = item.get("bulletFields") or []
-                    if isinstance(bullet_fields, list):
-                        description = " ".join(str(value) for value in bullet_fields)
+                    if strict:
+                        if offset == 0 and (type(page_total) is not int or page_total < 0):
+                            incomplete("missing or invalid initial total")
+                        if (
+                            reported_total is not None
+                            and type(page_total) is int
+                            and page_total > 0
+                            and page_total != reported_total
+                        ):
+                            incomplete(f"total changed to {page_total}")
+                    if isinstance(page_total, int) and page_total > 0:
+                        reported_total = page_total
+                    elif strict and offset == 0:
+                        reported_total = page_total
+                    postings = payload["jobPostings"]
+                    if not strict and not postings and reported_total is not None:
+                        if offset < reported_total:
+                            incomplete("empty page before reported total")
+                    if strict:
+                        paths = [
+                            item.get("externalPath") if isinstance(item, dict) else None
+                            for item in postings
+                        ]
+                        if any(not _usable_text(path) for path in paths):
+                            incomplete("posting has no usable identity")
+                        if len(set(paths)) != len(paths) or query_seen.intersection(paths):
+                            incomplete("duplicate or stalled page")
+                        query_seen.update(paths)
+                        if len(postings) > limit or len(query_seen) > reported_total:
+                            incomplete("page exceeds requested limit or reported total")
+                        if len(postings) < limit and len(query_seen) != reported_total:
+                            incomplete("short or empty page before reported total")
+                    if self.company.slug == "thermo-fisher-ppd":
+                        pending.extend(postings)
                     else:
-                        description = str(bullet_fields)
-                    eligibility_metadata = _eligibility_metadata(item)
-                    location_metadata = {}
-                    active_status_evidence = {}
-                    if cfg.get("detail_api_base"):
-                        try:
-                            detail_response = await self._request(
-                                "GET", cfg["detail_api_base"].rstrip("/") + external_path
+                        yield postings
+                    offset += len(postings)
+                    if not postings:
+                        break
+                    if reported_total is not None and offset >= reported_total:
+                        break
+                    if len(postings) < limit:
+                        break
+                else:
+                    incomplete("pagination cap reached")
+            if inventory is None and self.company.slug == "thermo-fisher-ppd":
+                yield pending
+
+        async for postings in listing_pages():
+            for item in postings:
+                if not isinstance(item, dict):
+                    _warn_skipped_item("Workday", self.company.slug, "not an object", item)
+                    continue
+                external_path = item.get("externalPath", "")
+                title = item.get("title")
+                if not _usable_text(title):
+                    _warn_skipped_item("Workday", self.company.slug, "missing title", item)
+                    continue
+                if not _usable_text(external_path) or (
+                    inventory is not None and not external_path.startswith("/job/")
+                ):
+                    _warn_skipped_item("Workday", self.company.slug, "missing URL", item)
+                    continue
+                if external_path in seen:
+                    continue
+                seen.add(external_path)
+                detail_url = cfg.get("detail_base_url", "").rstrip("/") + external_path
+                location_parts = [item.get("locationsText", "")]
+                bullet_fields = item.get("bulletFields") or []
+                if isinstance(bullet_fields, list):
+                    description = " ".join(str(value) for value in bullet_fields)
+                else:
+                    description = str(bullet_fields)
+                eligibility_metadata = _eligibility_metadata(item)
+                location_metadata = {}
+                active_status_evidence = {}
+                detail_usable = False
+                if inventory is None and cfg.get("detail_api_base"):
+                    try:
+                        detail_response = await self._request(
+                            "GET", cfg["detail_api_base"].rstrip("/") + external_path
+                        )
+                        detail = detail_response.json().get("jobPostingInfo", {})
+                        if _workday_detail_unavailable(detail):
+                            self._record_exclusion(
+                                item,
+                                title,
+                                external_path,
+                                "detail availability indicates posting is closed or unavailable",
                             )
-                            detail = detail_response.json().get("jobPostingInfo", {})
-                            if _workday_detail_unavailable(detail):
-                                self._record_exclusion(
-                                    item,
-                                    title,
-                                    external_path,
-                                    "detail availability indicates posting is closed or unavailable",
+                            continue
+                        apply_action = (detail.get("positionUserActions") or {}).get("applyAction")
+                        active_status_evidence = {
+                            "posted": detail.get("posted"),
+                            "canApply": detail.get("canApply"),
+                            "apply_url": apply_action.get("applyUrl")
+                            if isinstance(apply_action, dict)
+                            else None,
+                        }
+                        if validate_locations:
+                            primary = detail.get("location")
+                            additional = detail.get("additionalLocations") or []
+                            if (
+                                not _usable_text(primary)
+                                or not isinstance(additional, list)
+                                or any(not _usable_text(value) for value in additional)
+                                or not any(
+                                    patterns["locations"].search(value)
+                                    for value in [primary, *additional]
                                 )
-                                continue
-                            apply_action = (detail.get("positionUserActions") or {}).get(
-                                "applyAction"
-                            )
-                            active_status_evidence = {
-                                "posted": detail.get("posted"),
-                                "canApply": detail.get("canApply"),
-                                "apply_url": apply_action.get("applyUrl")
-                                if isinstance(apply_action, dict)
-                                else None,
-                            }
-                            if validate_locations:
-                                primary = detail.get("location")
-                                additional = detail.get("additionalLocations") or []
-                                if (
-                                    not _usable_text(primary)
-                                    or not isinstance(additional, list)
-                                    or any(not _usable_text(value) for value in additional)
-                                    or not any(
-                                        patterns["locations"].search(value)
-                                        for value in [primary, *additional]
-                                    )
-                                ):
-                                    raise WorkdayLocationValidationError(
-                                        "Workday detail does not confirm scoped location for "
-                                        f"{self.company.slug}{external_path}"
-                                    )
-                                scoped_additional = [
-                                    value
-                                    for value in additional
-                                    if patterns["locations"].search(value)
-                                ]
-                                primary_country = (detail.get("country") or {}).get("descriptor")
-                                if (
-                                    facet_country
-                                    and not scoped_additional
-                                    and primary_country != facet_country
-                                ):
-                                    raise WorkdayLocationValidationError(
-                                        "Workday primary country does not confirm location facet "
-                                        f"for {self.company.slug}{external_path}"
-                                    )
-                                # Country belongs to the primary location, never to an
-                                # additional location merely selected by a search facet.
-                                location_metadata = {
-                                    "workday_locations": {
-                                        "primary": primary,
-                                        "additional": additional,
-                                        "primary_country": detail.get("country"),
-                                        "requisition_location": detail.get(
-                                            "jobRequisitionLocation"
-                                        ),
-                                        "listing": item.get("locationsText"),
-                                        "facet_country": facet_country,
-                                        "scoped_additional": scoped_additional,
-                                    }
+                            ):
+                                raise WorkdayLocationValidationError(
+                                    "Workday detail does not confirm scoped location for "
+                                    f"{self.company.slug}{external_path}"
+                                )
+                            scoped_additional = [
+                                value for value in additional if patterns["locations"].search(value)
+                            ]
+                            primary_country = (detail.get("country") or {}).get("descriptor")
+                            if (
+                                facet_country
+                                and not scoped_additional
+                                and primary_country != facet_country
+                            ):
+                                raise WorkdayLocationValidationError(
+                                    "Workday primary country does not confirm location facet "
+                                    f"for {self.company.slug}{external_path}"
+                                )
+                            # Country belongs to the primary location, never to an
+                            # additional location merely selected by a search facet.
+                            location_metadata = {
+                                "workday_locations": {
+                                    "primary": primary,
+                                    "additional": additional,
+                                    "primary_country": detail.get("country"),
+                                    "requisition_location": detail.get("jobRequisitionLocation"),
+                                    "listing": item.get("locationsText"),
+                                    "facet_country": facet_country,
+                                    "scoped_additional": scoped_additional,
                                 }
-                                location_parts = [primary]
-                            eligibility_metadata.update(_eligibility_metadata(detail))
-                            description = _html_text(detail.get("jobDescription") or description)
+                            }
+                            location_parts = [primary]
+                        eligibility_metadata.update(_eligibility_metadata(detail))
+                        detail_description = _html_text(detail.get("jobDescription"))
+                        description = detail_description or _html_text(description)
+                        detail_locations = [
+                            detail.get("location"),
+                            *(detail.get("additionalLocations") or []),
+                            (detail.get("country") or {}).get("descriptor"),
+                            (detail.get("jobRequisitionLocation") or {})
+                            .get("country", {})
+                            .get("alpha2Code"),
+                        ]
+                        if validate_locations:
+                            # Put primary country before alternatives. Annotate only
+                            # validated additional labels with their scoped country;
+                            # this supplies US-availability evidence without rewriting
+                            # a foreign primary country or losing mixed-location facts.
                             detail_locations = [
-                                detail.get("location"),
-                                *(detail.get("additionalLocations") or []),
-                                (detail.get("country") or {}).get("descriptor"),
+                                primary_country,
                                 (detail.get("jobRequisitionLocation") or {})
                                 .get("country", {})
                                 .get("alpha2Code"),
+                                *(
+                                    f"{value}, {facet_country}"
+                                    if facet_country and value in scoped_additional
+                                    else value
+                                    for value in additional
+                                ),
                             ]
-                            if validate_locations:
-                                # Put primary country before alternatives. Annotate only
-                                # validated additional labels with their scoped country;
-                                # this supplies US-availability evidence without rewriting
-                                # a foreign primary country or losing mixed-location facts.
-                                detail_locations = [
-                                    primary_country,
-                                    (detail.get("jobRequisitionLocation") or {})
-                                    .get("country", {})
-                                    .get("alpha2Code"),
-                                    *(
-                                        f"{value}, {facet_country}"
-                                        if facet_country and value in scoped_additional
-                                        else value
-                                        for value in additional
-                                    ),
-                                ]
-                            for location in detail_locations:
-                                if location and location.casefold() not in {
-                                    value.casefold() for value in location_parts if value
-                                }:
-                                    location_parts.append(location)
-                        except WorkdayRequestError as exc:
-                            if exc.status_code == 429 or isinstance(
-                                exc, WorkdayRetryAfterBudgetError
-                            ):
-                                raise
-                            if validate_locations:
-                                self._record_exclusion(
-                                    item,
-                                    title,
-                                    external_path,
-                                    "detail request failed after retries",
-                                )
-                                logger.error(
-                                    "Excluding Workday posting after detail request failure "
-                                    "for %s%s: %s",
-                                    self.company.slug,
-                                    external_path,
-                                    exc,
-                                )
-                                continue
-                            logger.warning(
-                                "Unable to enrich Workday detail for %s%s; using listing fields: %s",
-                                self.company.slug,
-                                external_path,
-                                exc,
-                            )
-                        except WorkdayLocationValidationError as exc:
-                            if validate_locations:
-                                self._record_exclusion(
-                                    item, title, external_path, "location validation failed"
-                                )
-                                logger.error(
-                                    "Excluding Workday posting after location validation failure "
-                                    "for %s%s: %s",
-                                    self.company.slug,
-                                    external_path,
-                                    exc,
-                                )
-                                continue
+                        detail_usable = _usable_text(detail_description)
+                        for location in detail_locations:
+                            if location and location.casefold() not in {
+                                value.casefold() for value in location_parts if value
+                            }:
+                                location_parts.append(location)
+                    except WorkdayRequestError as exc:
+                        if selected is not None:
                             raise
-                        except httpx.HTTPStatusError as exc:
-                            if validate_locations:
-                                self._record_exclusion(
-                                    item, title, external_path, "detail HTTP failure"
-                                )
-                                logger.error(
-                                    "Excluding Workday posting after detail HTTP failure "
-                                    "for %s%s: %s",
-                                    self.company.slug,
-                                    external_path,
-                                    exc,
-                                )
-                                continue
-                            logger.warning(
-                                "Unable to enrich Workday detail for %s%s; using listing fields: %s",
+                        if exc.status_code == 429 or isinstance(
+                            exc, (WorkdayRetryAfterBudgetError, WorkdayChallengeError)
+                        ):
+                            raise
+                        if validate_locations:
+                            self._record_exclusion(
+                                item,
+                                title,
+                                external_path,
+                                "detail request failed after retries",
+                            )
+                            logger.error(
+                                "Excluding Workday posting after detail request failure "
+                                "for %s%s: %s",
                                 self.company.slug,
                                 external_path,
                                 exc,
                             )
-                        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
-                            if validate_locations:
-                                self._record_exclusion(
-                                    item,
-                                    title,
-                                    external_path,
-                                    "detail evidence malformed or unavailable",
-                                )
-                                logger.error(
-                                    "Excluding Workday posting after detail validation failure "
-                                    "for %s%s: %s",
-                                    self.company.slug,
-                                    external_path,
-                                    exc,
-                                )
-                                continue
-                            logger.warning(
-                                "Unable to enrich Workday detail for %s%s; using listing fields",
+                            continue
+                        logger.warning(
+                            "Unable to enrich Workday detail for %s%s; using listing fields: %s",
+                            self.company.slug,
+                            external_path,
+                            exc,
+                        )
+                    except WorkdayLocationValidationError as exc:
+                        if selected is not None:
+                            raise
+                        if validate_locations:
+                            self._record_exclusion(
+                                item, title, external_path, "location validation failed"
+                            )
+                            logger.error(
+                                "Excluding Workday posting after location validation failure "
+                                "for %s%s: %s",
                                 self.company.slug,
                                 external_path,
                                 exc,
                             )
-                    _append_raw_job(
-                        jobs,
-                        "Workday",
-                        self.company.slug,
-                        item,
-                        source_company=self.company.slug,
-                        external_job_id=external_path,
-                        title=title,
-                        location_raw="; ".join(str(value) for value in location_parts if value),
-                        description_raw=description,
-                        posted_at=_parse_datetime(item.get("postedOn")),
-                        url=detail_url or f"https://{site}{external_path}",
-                        metadata={
-                            "workday": item,
-                            "active_status_evidence": active_status_evidence,
-                            **location_metadata,
-                            **eligibility_metadata,
-                        },
-                    )
-                offset += len(postings)
-                if not postings:
-                    break
-                if reported_total is not None and offset >= reported_total:
-                    break
-                if len(postings) < limit:
-                    break
+                            continue
+                        raise
+                    except httpx.HTTPStatusError as exc:
+                        if selected is not None:
+                            raise
+                        if validate_locations:
+                            self._record_exclusion(
+                                item, title, external_path, "detail HTTP failure"
+                            )
+                            logger.error(
+                                "Excluding Workday posting after detail HTTP failure for %s%s: %s",
+                                self.company.slug,
+                                external_path,
+                                exc,
+                            )
+                            continue
+                        logger.warning(
+                            "Unable to enrich Workday detail for %s%s; using listing fields: %s",
+                            self.company.slug,
+                            external_path,
+                            exc,
+                        )
+                    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+                        if selected is not None:
+                            raise
+                        if validate_locations:
+                            self._record_exclusion(
+                                item,
+                                title,
+                                external_path,
+                                "detail evidence malformed or unavailable",
+                            )
+                            logger.error(
+                                "Excluding Workday posting after detail validation failure "
+                                "for %s%s: %s",
+                                self.company.slug,
+                                external_path,
+                                exc,
+                            )
+                            continue
+                        logger.warning(
+                            "Unable to enrich Workday detail for %s%s; using listing fields",
+                            self.company.slug,
+                            external_path,
+                            exc,
+                        )
+                _append_raw_job(
+                    jobs,
+                    "Workday",
+                    self.company.slug,
+                    item,
+                    source_company=self.company.slug,
+                    external_job_id=external_path,
+                    title=title,
+                    location_raw="; ".join(str(value) for value in location_parts if value),
+                    description_raw=description,
+                    posted_at=_parse_datetime(item.get("postedDate") or item.get("postedOn")),
+                    url=detail_url or f"https://{site}{external_path}",
+                    metadata={
+                        "workday": item,
+                        **(
+                            {"workday_detail_usable": detail_usable} if selected is not None else {}
+                        ),
+                        "active_status_evidence": active_status_evidence,
+                        **location_metadata,
+                        **eligibility_metadata,
+                    },
+                )
+        if inventory is not None:
+            if len(jobs) != len(seen):
+                raise SourceError("Workday listing rows failed normalization")
+            inventory.verify(scope, "all listing queries reconciled to reported totals")
         return jobs
 
 
@@ -1965,6 +2325,7 @@ class TeamtailorSource(JobSource):
 class CityOfHopeSource(JobSource):
     """Server-rendered City of Hope listings, hydrating only matched candidates."""
 
+    max_pages = 100
     _job_link = re.compile(r"/job/[^?#]+", re.I)
     _remote = re.compile(r"United States\s*\(This is a remote job\)", re.I)
     _job_ref = re.compile(
@@ -1985,9 +2346,9 @@ class CityOfHopeSource(JobSource):
         return anchor.parent or anchor
 
     @classmethod
-    def _listing_items(cls, content: str, base_url: str) -> list[dict[str, Any]]:
-        soup = BeautifulSoup(content, "html.parser")
-        items: dict[str, dict[str, Any]] = {}
+    def _listing_items(cls, content: str | Tag, base_url: str) -> list[dict[str, Any]]:
+        soup = BeautifulSoup(content, "html.parser") if isinstance(content, str) else content
+        items: dict[tuple[str, str], dict[str, Any]] = {}
         for anchor in soup.select("a[href]"):
             detail_url = urljoin(base_url, anchor["href"])
             if not cls._job_link.search(urlsplit(detail_url).path):
@@ -2050,10 +2411,11 @@ class CityOfHopeSource(JobSource):
                 ).encode()
             ).hexdigest()
             items.setdefault(
-                job_id,
+                (job_id, detail_url),
                 {
                     "id": job_id,
                     "job_ref": job_ref,
+                    "posting_id": path_id.group(1) if path_id else None,
                     "title": title,
                     "url": detail_url,
                     "location": location,
@@ -2086,24 +2448,69 @@ class CityOfHopeSource(JobSource):
         response.raise_for_status()
         return response
 
-    async def fetch(self) -> list[RawJob]:
+    async def fetch_inventory(self) -> SourceInventory:
+        inventory = SourceInventory([])
+        try:
+            await self.fetch(inventory=inventory)
+        except (SourceError, httpx.HTTPError, ValueError) as exc:
+            inventory.interrupt(exc)
+        return inventory
+
+    async def fetch(self, *, inventory: SourceInventory | None = None) -> list[RawJob]:
         endpoint = str(self.company.ats_config["listing_endpoint"])
-        jobs: list[RawJob] = []
+        jobs: list[RawJob] = inventory.jobs if inventory is not None else []
         seen: set[str] = set()
-        for page_number in range(1, 101):
+        by_ref: dict[str, RawJob] = {}
+        reported_total = None
+        missing_count_evidence = False
+        for page_number in range(1, self.max_pages + 1):
             url = endpoint if page_number == 1 else self._next_page_url(endpoint, page_number)
             response = await self._get(url)
-            items = self._listing_items(response.text, url)
-            if not items:
-                break
+            if inventory is None:
+                items = self._listing_items(response.text, url)
+            else:
+                soup = BeautifulSoup(response.text, "html.parser")
+                results = soup.select_one(".search-results")
+                items = self._listing_items(results, url) if results is not None else []
+                totals = {
+                    int(match.group(1).replace(",", ""))
+                    for heading in soup.select(".job-page-headers h2")
+                    if (
+                        match := re.match(
+                            r"Found ([\d,]+) jobs?\b", heading.get_text(" ", strip=True)
+                        )
+                    )
+                }
+                next_pages = {
+                    urljoin(str(response.url), link["href"])
+                    for link in soup.select(".pagination a.next[href]")
+                }
+                ids = {item["id"] for item in items}
+                repeated = len(ids) != len(items) or bool(seen.intersection(ids))
+                if urlsplit(str(response.url))._replace(fragment="") != urlsplit(url):
+                    raise SourceError(
+                        "City of Hope redirected outside the requested inventory page"
+                    )
+                inventory.scope = _inventory_scope(self.company, endpoint)
             for item in items:
                 if item["id"] in seen:
+                    prior = by_ref.get(item["id"])
+                    if prior and item["posting_id"]:
+                        data = prior.metadata["city_of_hope"]
+                        ids = set(data.get("posting_ids", [data["posting_id"]])) - {None}
+                        if item["posting_id"] not in ids:
+                            ids.add(item["posting_id"])
+                            data["posting_ids"] = sorted(ids)
+                            data["listing_hash"] = hashlib.sha256(
+                                "|".join([item["listing_hash"], *sorted(ids)]).encode()
+                            ).hexdigest()
                     continue
                 seen.add(item["id"])
                 remote_evidence = "United States (This is a remote job)" if item["remote"] else ""
                 metadata = {
                     "city_of_hope": {
                         "job_ref": item["job_ref"],
+                        "posting_id": item["posting_id"],
                         "detail_url": item["url"],
                         "category": item["category"],
                         "job_type": item["job_type"],
@@ -2129,8 +2536,44 @@ class CityOfHopeSource(JobSource):
                     url=item["url"],
                     metadata=metadata,
                 )
-            if len(items) < 20:
+                if jobs and jobs[-1].stable_external_id == item["id"]:
+                    by_ref[item["id"]] = jobs[-1]
+            if inventory is None and len(items) < 20:
                 break
+            if inventory is None:
+                continue
+            if repeated or len(jobs) != len(seen):
+                raise SourceError("City of Hope repeated a requisition or failed to parse a row")
+            if len(totals) != 1:
+                missing_count_evidence = True
+                inventory.reason = "City of Hope did not publish an unambiguous inventory total"
+            elif reported_total is None and page_number == 1:
+                reported_total = next(iter(totals))
+            elif reported_total is not None and totals != {reported_total}:
+                raise SourceError("City of Hope reported total changed while paging")
+            if results is None and (reported_total != 0 or items):
+                if reported_total is not None:
+                    raise SourceError("City of Hope published a count but no result container")
+                inventory.reason = "City of Hope result container was unavailable"
+                break
+            if not next_pages:
+                if reported_total == len(jobs) and not missing_count_evidence:
+                    inventory.verify(
+                        inventory.scope,
+                        "published count and terminal pagination reconciled",
+                    )
+                elif reported_total is not None:
+                    raise SourceError(
+                        "City of Hope terminated before its published count reconciled"
+                    )
+                break
+            if not items or reported_total is not None and len(jobs) >= reported_total:
+                raise SourceError("City of Hope next link contradicts the result count")
+            if next_pages != {self._next_page_url(endpoint, page_number + 1)}:
+                raise SourceError("City of Hope published an unexpected next-page link")
+        else:
+            if inventory is not None:
+                inventory.interrupt(SourceError("City of Hope pagination cap reached"))
         return jobs
 
     async def hydrate(self, raw: RawJob) -> RawJob:
@@ -3224,26 +3667,45 @@ class SourceRunner:
         self.client = client
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self.domain_locks: dict[str, asyncio.Lock] = {}
+        self.workday_lock = asyncio.Lock()
         self.workday_controller = WorkdayRequestController()
+
+    async def fetch_inventory(self, company: CompanyConfig) -> SourceInventory:
+        domain = httpx.URL(str(company.careers_url)).host or company.slug
+        lock = self.domain_locks.setdefault(domain, asyncio.Lock())
+        if company.ats_type is AtsType.WORKDAY:
+            async with self.workday_lock, self.semaphore, lock:
+                source = WorkdaySource(company, self.client, self.workday_controller)
+                return await source.fetch_inventory()
+        async with self.semaphore, lock:
+            source = SOURCE_CLASSES[company.ats_type](company, self.client)
+            if hasattr(source, "fetch_inventory"):
+                return await source.fetch_inventory()
+            jobs = await source.fetch()
+            inventory = SourceInventory(jobs, warnings=list(getattr(source, "warnings", [])))
+            if isinstance(source, (DynamicsAtsSource, OracleSource)):
+                inventory.verify(
+                    _inventory_scope(company, company.ats_config),
+                    "adapter reconciled provider count",
+                )
+            return inventory
 
     async def fetch_with_warnings(
         self, company: CompanyConfig
     ) -> tuple[list[RawJob], list[dict[str, str]]]:
-        domain = httpx.URL(str(company.careers_url)).host or company.slug
-        lock = self.domain_locks.setdefault(domain, asyncio.Lock())
-        async with self.semaphore, lock:
-            if company.ats_type is AtsType.WORKDAY:
-                source = WorkdaySource(company, self.client, self.workday_controller)
-            else:
-                source = SOURCE_CLASSES[company.ats_type](company, self.client)
-            jobs = await source.fetch()
-            return jobs, list(getattr(source, "warnings", []))
+        inventory = await self.fetch_inventory(company)
+        if inventory.error is not None:
+            raise inventory.error
+        return inventory.jobs, inventory.warnings
 
     async def fetch(self, company: CompanyConfig) -> list[RawJob]:
         jobs, _warnings = await self.fetch_with_warnings(company)
         return jobs
 
     async def hydrate_candidate(self, company: CompanyConfig, raw: RawJob) -> RawJob:
+        if company.ats_type is AtsType.WORKDAY:
+            source = WorkdaySource(company, self.client, self.workday_controller)
+            return await source.hydrate(raw)
         source_class = SOURCE_CLASSES[company.ats_type]
         source = source_class(company, self.client)
         hydrate = getattr(source, "hydrate", None)

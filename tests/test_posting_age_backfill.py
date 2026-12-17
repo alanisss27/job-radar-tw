@@ -6,6 +6,7 @@ from sqlalchemy import select, update
 from job_monitor import pipeline
 from job_monitor.config import Settings
 from job_monitor.models import MatchResult
+from job_monitor.sources import InventoryStatus, SourceInventory
 from job_monitor.storage import MatchDecision, Storage, jobs, source_runs
 from test_candidate_eligibility import PROFILE, preferences, raw
 from test_pipeline import FakeNotifier
@@ -56,9 +57,13 @@ async def test_age_backfill_only_current_official_matches_once(tmp_path, monkeyp
         def __init__(self, *args):
             pass
 
-        async def fetch(self, company):
+        async def fetch_inventory(self, company):
             # Missing/closed historical records are not returned by the employer.
-            return [postings[0], postings[3], postings[4]]
+            return SourceInventory(
+                [postings[0], postings[3], postings[4]],
+                status=InventoryStatus.COMPLETE,
+                scope="test-authoritative-source-scope",
+            )
 
     notifier = FakeNotifier()
     monkeypatch.setattr(pipeline, "Storage", lambda *args, **kwargs: db)

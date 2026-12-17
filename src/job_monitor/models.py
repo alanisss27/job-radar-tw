@@ -259,6 +259,8 @@ class RawJob(BaseModel):
         )
         if self.metadata.get("eligibility"):
             normalized += "|" + json.dumps(self.metadata["eligibility"], sort_keys=True)
+        if self.metadata.get("workday_inventory"):
+            normalized += "|" + json.dumps(self.metadata["workday_inventory"], sort_keys=True)
         return hashlib.sha256(normalized.encode()).hexdigest()
 
 

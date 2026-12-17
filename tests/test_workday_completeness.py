@@ -223,3 +223,134 @@ async def test_location_batches_preserve_scope_and_union_overlapping_jobs(thermo
     assert len(await fetch(thermo)) == 4
     assert [len(b) for b in batches] == [100, 100, 1]
     assert [i for b in batches for i in b] == [str(i) for i in range(201)]
+
+
+@pytest.mark.parametrize("slug", ["thermo-fisher-ppd", "other-workday"])
+@respx.mock
+async def test_listing_phase_precedes_details_only_for_thermo(thermo, slug):
+    thermo.slug = slug
+    thermo.ats_config.update(
+        detail_api_base="https://example.com/details",
+        facet_patterns={"locations": ", USA$"},
+        location_facet_batch_size=1,
+    )
+    events = []
+    board_changed = False
+
+    def listing(request):
+        body = json.loads(request.content)
+        if not body["appliedFacets"]:
+            return httpx.Response(
+                200,
+                json={
+                    "facets": [
+                        {
+                            "facetParameter": "locations",
+                            "values": [
+                                {"id": str(i), "descriptor": f"City {i}, USA"} for i in range(2)
+                            ],
+                        }
+                    ]
+                },
+            )
+        batch = int(body["appliedFacets"]["locations"][0])
+        offset = body["offset"]
+        events.append(("listing", batch, offset))
+        # Detail work advances the simulated live board. Interleaving would
+        # invalidate the next page's total, as in the production incident.
+        return httpx.Response(
+            200,
+            json={
+                "total": 22 if board_changed else 21,
+                "jobPostings": postings(offset + batch * 20, min(20, 21 - offset)),
+            },
+        )
+
+    def detail(request):
+        nonlocal board_changed
+        board_changed = True
+        events.append(("detail", request.url.path))
+        return httpx.Response(
+            200,
+            json={
+                "jobPostingInfo": {
+                    "jobDescription": "<p>Enriched description</p>",
+                    "location": "Boston, MA, USA",
+                    "additionalLocations": ["Remote, USA"],
+                    "country": {"descriptor": "United States of America"},
+                }
+            },
+        )
+
+    respx.post(thermo.ats_config["endpoint"]).mock(side_effect=listing)
+    respx.get(url__startswith="https://example.com/details/").mock(side_effect=detail)
+    if slug != "thermo-fisher-ppd":
+        with pytest.raises(SourceError, match="total changed"):
+            await fetch(thermo)
+        assert events[1][0] == "detail"
+        return
+    jobs = await fetch(thermo)
+    assert events[:4] == [
+        ("listing", 0, 0),
+        ("listing", 0, 20),
+        ("listing", 1, 0),
+        ("listing", 1, 20),
+    ]
+    assert all(event[0] == "detail" for event in events[4:])
+    assert len(jobs) == 41  # One posting overlaps the two batches.
+    assert len(events[4:]) == 41
+    assert {job.external_job_id for job in jobs} == {f"/job/US/R-{i}" for i in range(41)}
+    assert all(job.description_raw == "Enriched description" for job in jobs)
+    assert all(
+        job.location_raw == "Boston, MA, USA; Remote, USA; United States of America" for job in jobs
+    )
+
+
+@pytest.mark.parametrize("failure", ["total", "identity", "duplicate", "truncated"])
+@pytest.mark.parametrize("batch", [0, 1])
+@respx.mock
+async def test_listing_failure_discards_all_batches_before_details(thermo, failure, batch):
+    thermo.ats_config.update(
+        detail_api_base="https://example.com/details",
+        facet_patterns={"locations": ", USA$"},
+        location_facet_batch_size=1,
+    )
+
+    def listing(request):
+        body = json.loads(request.content)
+        if not body["appliedFacets"]:
+            return httpx.Response(
+                200,
+                json={
+                    "facets": [
+                        {
+                            "facetParameter": "locations",
+                            "values": [
+                                {"id": str(i), "descriptor": f"City {i}, USA"} for i in range(2)
+                            ],
+                        }
+                    ]
+                },
+            )
+        current = int(body["appliedFacets"]["locations"][0])
+        offset = body["offset"]
+        rows = postings(offset + current * 40, 20)
+        total = 40
+        if current == batch and offset == 20:
+            if failure == "total":
+                total = 41
+            elif failure == "identity":
+                rows[0].pop("externalPath")
+            elif failure == "duplicate":
+                rows = postings(current * 40, 20)
+            else:
+                rows = []
+        return httpx.Response(200, json={"total": total, "jobPostings": rows})
+
+    respx.post(thermo.ats_config["endpoint"]).mock(side_effect=listing)
+    details = respx.get(url__startswith="https://example.com/details/").respond(
+        200, json={"jobPostingInfo": {}}
+    )
+    with pytest.raises(SourceError, match="incomplete coverage"):
+        await fetch(thermo)
+    assert details.call_count == 0

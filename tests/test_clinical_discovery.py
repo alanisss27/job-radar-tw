@@ -33,7 +33,6 @@ def test_biotech_sources_are_clinical_discovery_only():
         "treeline-biosciences": ("greenhouse", {"board_token": "treelinebiosciences"}),
         "disc-medicine": ("greenhouse", {"board_token": "discmedicine"}),
         "spyre-therapeutics": ("greenhouse", {"board_token": "spyretherapeutics"}),
-        "apogee-therapeutics": ("greenhouse", {"board_token": "apogeetherapeutics"}),
         "seaport-therapeutics": ("greenhouse", {"board_token": "seaporttherapeutics"}),
         "peptilogics": ("greenhouse", {"board_token": "peptilogics"}),
         "kailera": ("greenhouse", {"board_token": "kailera"}),
@@ -97,6 +96,9 @@ def test_biotech_sources_are_clinical_discovery_only():
         assert company.ats_config == ats_config
 
     assert COMPANIES["komodo-health"].profiles == ["clinical-discovery"]
+    assert not COMPANIES["apogee-therapeutics"].enabled
+    assert COMPANIES["apogee-therapeutics"].ats_type.value == "greenhouse"
+    assert COMPANIES["apogee-therapeutics"].ats_config == {"board_token": "apogeetherapeutics"}
     assert not COMPANIES["abzena"].enabled
     assert not COMPANIES["arcellx"].enabled
     assert not COMPANIES["databricks"].enabled

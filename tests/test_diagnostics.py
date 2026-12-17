@@ -113,17 +113,22 @@ async def test_zero_match_run_persists_diagnostics_and_renders_summary(monkeypat
         def __init__(self, *args):
             pass
 
-        async def fetch_with_warnings(self, company):
-            return [
-                RawJob(
-                    source_company="acme",
-                    external_job_id="1",
-                    title="Unrelated role",
-                    location_raw="Remote",
-                    description_raw="Unrelated work",
-                    url="https://example.test/1",
-                )
-            ], [{"reason": "location validation failed", "company": "Otsuka"}]
+        async def fetch_inventory(self, company):
+            inventory = pipeline.SourceInventory(
+                [
+                    RawJob(
+                        source_company="acme",
+                        external_job_id="1",
+                        title="Unrelated role",
+                        location_raw="Remote",
+                        description_raw="Unrelated work",
+                        url="https://example.test/1",
+                    )
+                ],
+                warnings=[{"reason": "location validation failed", "company": "Otsuka"}],
+            )
+            inventory.verify("acme", "fixture contains the complete listing")
+            return inventory
 
     monkeypatch.setattr(pipeline, "SourceRunner", Runner)
     monkeypatch.setattr(
