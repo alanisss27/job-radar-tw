@@ -979,11 +979,15 @@ class WorkdaySource(JobSource):
                     if inventory is not None:
                         postings = payload["jobPostings"]
                         yield postings
-                        # Vertex and the existing strict Thermo contract use zero
+                        # These boards and strict queries can use zero
                         # as a continuation sentinel. Only an exact unique-ID count
                         # against the initial total can complete those queries.
                         continuation_zero = (
-                            (strict or self.company.slug == "vertex-pharmaceuticals")
+                            (
+                                strict
+                                or self.company.slug
+                                in {"vertex-pharmaceuticals", "adventhealth", "premier-research"}
+                            )
                             and type(page_total) is int
                             and page_total == 0
                             and bool(postings)

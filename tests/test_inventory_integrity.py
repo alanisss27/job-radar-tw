@@ -341,3 +341,154 @@ def test_apogee_retirement_preserves_catalog_identity():
     assert not apogee.enabled
     assert apogee.ats_config["board_token"] == "apogeetherapeutics"
     assert sum(company.enabled for company in companies) == 91
+
+
+@pytest.mark.parametrize(
+    ("initial", "first", "later", "second", "status", "count"),
+    [
+        (3, [1, 2], 0, [3], InventoryStatus.COMPLETE, 3),
+        (3, [1, 2], 3, [3], InventoryStatus.COMPLETE, 3),
+        (3, [1, 2], None, [3], InventoryStatus.COMPLETE, 3),
+        (3, [1, 2], "missing", [3], InventoryStatus.COMPLETE, 3),
+        (3, [1, 2], 4, [3], InventoryStatus.PARTIAL, 3),
+        (3, [1, 2], "0", [3], InventoryStatus.PARTIAL, 3),
+        (3, [1, 2], False, [3], InventoryStatus.PARTIAL, 3),
+        (3, [1, 2], -1, [3], InventoryStatus.PARTIAL, 3),
+        (4, [1, 2], 0, [3], InventoryStatus.PARTIAL, 3),
+        (4, [1, 2], 0, [], InventoryStatus.PARTIAL, 2),
+        (4, [1, 2], 0, [3, 3], InventoryStatus.PARTIAL, 3),
+        (4, [1, 2], 0, [2, 3], InventoryStatus.PARTIAL, 3),
+        (4, [1, 2], 0, [1, 2], InventoryStatus.PARTIAL, 2),
+        (3, [1, 2], 0, [3, 4], InventoryStatus.PARTIAL, 4),
+        (0, [1], None, None, InventoryStatus.PARTIAL, 1),
+        (0, [], None, None, InventoryStatus.EMPTY, 0),
+        ("missing", [], None, None, InventoryStatus.FAILED, 0),
+        (None, [], None, None, InventoryStatus.FAILED, 0),
+        (False, [], None, None, InventoryStatus.FAILED, 0),
+        (-1, [], None, None, InventoryStatus.FAILED, 0),
+        ("0", [], None, None, InventoryStatus.FAILED, 0),
+    ],
+)
+@pytest.mark.parametrize("slug", ["adventhealth", "premier-research"])
+async def test_continuation_zero_contract(slug, initial, first, later, second, status, count):
+    company = workday_company()
+    company.slug = slug
+    pages = [(initial, first)]
+    if second is not None:
+        pages.append((later, second))
+
+    def respond(request):
+        total, ids = pages.pop(0)
+        payload = {"jobPostings": [posting(i) for i in ids]}
+        if total != "missing":
+            payload["total"] = total
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runner = SourceRunner(client)
+        runner.workday_controller = WorkdayRequestController(0)
+        result = await runner.fetch_inventory(company)
+    assert not pages
+    assert result.status is status
+    assert len({job.stable_external_id for job in result.jobs}) == len(result.jobs) == count
+
+
+@pytest.mark.parametrize(
+    ("slug", "discovery", "bounded", "status", "count", "offsets"),
+    [
+        ("adventhealth", None, True, InventoryStatus.PARTIAL, 60, [0, 20, 40]),
+        ("adventhealth", None, False, InventoryStatus.COMPLETE, 103, [0, 20, 40, 60, 80, 100]),
+        ("premier-research", 82, True, InventoryStatus.COMPLETE, 36, [0, 0, 20]),
+        ("premier-research", 97, True, InventoryStatus.COMPLETE, 36, [0, 0, 20]),
+        ("premier-research", None, True, InventoryStatus.FAILED, 0, [0]),
+    ],
+)
+async def test_continuation_zero_registry_replay(
+    monkeypatch, tmp_path, slug, discovery, bounded, status, count, offsets
+):
+    import json
+    import runpy
+
+    company = next(c for c in load_companies(Path("config/companies.yml")) if c.slug == slug)
+    premier = slug == "premier-research"
+    total = 36 if premier else 103
+    requests = []
+
+    def respond(request):
+        assert request.method == "POST"
+        body = json.loads(request.content)
+        requests.append(body)
+        offset = body["offset"]
+        if premier and len(requests) == 1:
+            assert body == {"offset": 0, "searchText": "", "limit": 1, "appliedFacets": {}}
+            facet = {
+                "facetParameter": "locations",
+                "values": [{"descriptor": "United States of America", "id": "us"}],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "total": discovery or 82,
+                    "jobPostings": [posting(999)],
+                    "facets": [facet] if discovery else [],
+                },
+            )
+        expected = {"locations": ["us"]} if premier else company.ats_config["applied_facets"]
+        assert body["appliedFacets"] == expected
+        assert body["limit"] == 20 and body["searchText"] == ""
+        return httpx.Response(
+            200,
+            json={
+                "total": total if offset == 0 else 0,
+                "jobPostings": [
+                    posting(i, "Warehouse Picker") for i in range(offset, min(offset + 20, total))
+                ],
+            },
+        )
+
+    harness = runpy.run_path("scripts/phase15_workday_validation.py")
+    budget = harness["ValidationBudget"]()
+    budget.current_company = slug
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runner = SourceRunner(harness["BudgetedClient"](client, budget) if bounded else client)
+        runner.workday_controller = WorkdayRequestController(0)
+        inventory = await runner.fetch_inventory(company)
+    assert [body["offset"] for body in requests] == offsets
+    assert inventory.status is status
+    assert [job.stable_external_id for job in inventory.jobs] == [f"/job/{i}" for i in range(count)]
+    if bounded:
+        assert budget.physical_attempts == budget.listing_attempts[slug] == len(offsets)
+    if status is InventoryStatus.FAILED:
+        assert "resolved no IDs" in inventory.reason
+        return
+    if not bounded:
+        return
+    if not premier:
+        assert isinstance(inventory.error, harness["ValidationBudgetExceeded"])
+
+    async def fetch(self, requested):
+        assert requested.slug == slug
+        return inventory
+
+    db = Storage(f"sqlite:///{tmp_path / 'closure.db'}", create_schema=True)
+    monkeypatch.setattr(db, "mark_missing", lambda *a, **kw: pytest.fail("unexpected closure"))
+    monkeypatch.setattr(pipeline, "Storage", lambda *a, **kw: db)
+    monkeypatch.setattr(SourceRunner, "fetch_inventory", fetch)
+    monkeypatch.setattr(httpx.AsyncClient, "send", lambda *a, **kw: pytest.fail("unexpected HTTP"))
+    report = await pipeline.run_pipeline(
+        Settings(_env_file=None, database_url="sqlite:///unused"),
+        [company],
+        load_profiles(Path("config/profiles.yml")),
+        load_preferences(Path("config/preferences.yml")),
+        suppress_notifications=True,
+        run_key="continuation-test",
+    )
+    evidence = report.source_inventory[slug]
+    assert evidence["closure"] == "withheld"
+    assert evidence["status"] is status
+    assert report.listing_ids_recovered == count
+    assert report.jobs_closed == 0
+    if premier:
+        assert "detail-dependent" in evidence["closure_reason"]
+    else:
+        assert report.sources_partial == 1
